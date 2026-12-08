@@ -120,7 +120,49 @@ El repositorio incluye el workflow [.github/workflows/android.yml](.github/workf
 3. Descarga el artefacto **semaforo-huidu-debug** (contiene `app-debug.apk`).
 4. Cópialo al móvil e instálalo (activa antes «Instalar apps de origen desconocido»).
 
-El APK del workflow está firmado con la clave de depuración; sirve para probar y uso personal. Para publicarlo en Google Play necesitarías generar una **clave de firma** propia y un build `assembleRelease` firmado.
+El APK del workflow está firmado con la clave de depuración; sirve para probar y uso personal. Para un APK de **release firmado** (instalable de forma estable y publicable en Google Play), configura una clave de firma: ver abajo.
+
+### APK de release firmado
+
+Un APK de release necesita una **keystore**. Genérala una sola vez (dentro de `android/`) y guárdala bien (si la pierdes no podrás actualizar la app instalada):
+
+```bash
+cd android
+keytool -genkeypair -v -keystore semaforo.jks -alias semaforo \
+  -keyalg RSA -keysize 2048 -validity 10000
+```
+
+#### En GitHub Actions
+
+1. Convierte la keystore a base64:
+   - Windows (PowerShell): `[Convert]::ToBase64String([IO.File]::ReadAllBytes("semaforo.jks")) | Set-Content k.txt`
+   - macOS/Linux: `base64 -i semaforo.jks -o k.txt`
+2. En GitHub: **Settings → Secrets and variables → Actions → New repository secret**, crea:
+   - `ANDROID_KEYSTORE_BASE64` — el contenido del archivo base64
+   - `ANDROID_KEYSTORE_PASSWORD` — la contraseña de la keystore
+   - `ANDROID_KEY_ALIAS` — el alias (p. ej. `semaforo`)
+   - `ANDROID_KEY_PASSWORD` — la contraseña de la clave
+3. Vuelve a lanzar el workflow. Además del APK de depuración aparecerá el artefacto **semaforo-huidu-release** con el APK firmado. Si no defines los secrets, el paso de release simplemente se omite.
+
+#### En local
+
+Crea `android/keystore.properties` (está en `.gitignore`, no se sube):
+
+```properties
+storeFile=../semaforo.jks
+storePassword=TU_PASSWORD
+keyAlias=semaforo
+keyPassword=TU_PASSWORD
+```
+
+Y compila:
+
+```bash
+cd android
+gradlew.bat assembleRelease   # macOS/Linux: ./gradlew assembleRelease
+```
+
+El APK firmado queda en `android/app/build/outputs/apk/release/app-release.apk`.
 
 ### Compilar en local
 
