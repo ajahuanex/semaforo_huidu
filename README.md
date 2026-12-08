@@ -1,21 +1,114 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# semaforo_huidu — Huidu LED Wi-Fi Studio
 
-# Run and deploy your AI Studio app
+Consola web para controlar matrices LED **Huidu** (protocolos **HD2020/Gen6** sobre UDP y **SDK 2.0** sobre TCP/XML) desde tu red local: editor de programas (texto, reloj, contador y semáforo), previsualización de la matriz HUB75, inspector de tramas y utilidades de diagnóstico.
 
-This contains everything you need to run your app locally.
+> **Debe ejecutarse en local.** El equipo que ejecuta la app tiene que estar en la **misma red Wi‑Fi/LAN que la controladora LED**, porque el panel se controla por UDP/TCP directo. Un despliegue en la nube no podría alcanzar la IP privada de la tarjeta.
 
-View your app in AI Studio: https://ai.studio/apps/00d24e03-6801-4b27-83a1-a7d1fc779361
+## Requisitos
 
-## Run Locally
+- **Node.js 20.19+** (recomendado 22 LTS) y npm.
+- Un equipo conectado a la **misma red** que la matriz LED.
+- No requiere claves de API ni variables de entorno.
 
-**Prerequisites:**  Node.js
+## Ejecutar en local
 
+1. Instalar dependencias:
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
-# semaforo_huidu
+   ```bash
+   npm install
+   ```
+
+2. Arrancar el servidor de desarrollo:
+
+   ```bash
+   npm run dev
+   ```
+
+3. Abrir en el navegador: **http://localhost:3000**
+
+El servidor Express escucha en `0.0.0.0:3000`, así que también puedes abrirlo desde otro dispositivo de la misma red con `http://IP-DEL-EQUIPO:3000`.
+
+### macOS
+
+Si aún no tienes Node.js, instálalo con [Homebrew](https://brew.sh/):
+
+```bash
+brew install node
+```
+
+O con `nvm` si prefieres gestionar varias versiones:
+
+```bash
+brew install nvm   # y sigue las instrucciones que imprime al terminar
+nvm install 22
+```
+
+Comprueba la versión instalada (debe ser 20.19 o superior):
+
+```bash
+node -v && npm -v
+```
+
+Después, igual que arriba:
+
+```bash
+npm install
+npm run dev
+```
+
+Y abre **http://localhost:3000**.
+
+Antes de conectar con la matriz, revisa estos ajustes de macOS:
+
+- **Wi‑Fi:** conéctate a la red de la controladora desde el menú de Wi‑Fi. Si macOS no cambia sola (esa red suele no tener internet), ve a **Ajustes del Sistema → Wi‑Fi** y selecciónala manualmente.
+- **Permiso de red local** (macOS 15+): la primera vez aparece un aviso para permitir que Node busque dispositivos en la red local → pulsa **Permitir**. Si lo denegaste, actívalo en **Ajustes del Sistema → Privacidad y seguridad → Red local** y vuelve a arrancar `npm run dev`.
+- **Firewall:** si está activo (**Ajustes del Sistema → Red → Firewall**), permite las conexiones entrantes de Node.js.
+- **IP autoasignada (`169.254.x.x`):** si macOS avisa de que la Wi‑Fi tiene una dirección autoasignada, el AP de la matriz no está repartiendo DHCP; asigna una IP manual del mismo rango (p. ej. `192.168.4.20`, máscara `255.255.255.0`).
+
+### Windows
+
+Con Node.js instalado desde [nodejs.org](https://nodejs.org/) (o `winget install OpenJS.NodeJS.LTS`), ejecuta `npm install` y `npm run dev` en PowerShell. Si el descubrimiento no funciona, permite a Node.js en el **Firewall de Windows Defender** el uso de redes privadas.
+
+## Conectar con la matriz LED
+
+El equipo donde corre la app debe estar en la misma red que la controladora:
+
+- **Modo AP (punto de acceso):** la controladora crea su propia Wi‑Fi. Conecta el equipo a esa red y localiza su IP con el botón **Detectar** de la app (suele ser `192.168.4.1` para UDP 6101 o `192.168.6.1` para TCP 10001).
+- **Modo LAN/STA:** la controladora está unida a tu router; equipo y matriz deben estar en la misma red.
+
+Puertos implicados (permítelos en el firewall del equipo):
+
+- **UDP 6101** — HD2020 / "simple colour": descubrimiento por difusión y envío de programas.
+- **TCP 10001** — SDK 2.0 (comandos XML).
+- **UDP 10001 y 9527** — difusión de descubrimiento del SDK.
+
+Si el descubrimiento no encuentra nada, revisa que estés en la red correcta y que el firewall permita a Node.js usar redes privadas.
+
+## Build de producción (opcional)
+
+```bash
+npm run build
+```
+
+Y arranca el servidor sirviendo la carpeta `dist`:
+
+```bash
+# PowerShell
+$env:NODE_ENV="production"; npm start
+
+# bash / macOS / Linux
+NODE_ENV=production npm start
+```
+
+Sin `NODE_ENV=production` el servidor arranca en modo desarrollo (Vite en middleware).
+
+## Estructura
+
+- `server.ts` — servidor Express con todas las operaciones de red (UDP/TCP) hacia la controladora.
+- `src/` — interfaz React (estudio de programas, semáforo, previsualización, inspector de SDK).
+- `.huidu-ref/` — referencia del protocolo (Go/C) usada como documentación.
+
+## Solución de problemas
+
+- **"Tiempo de espera agotado" / "Sin respuesta del controlador":** el equipo no está en la red de la matriz o el firewall bloquea los puertos UDP 6101 / TCP 10001.
+- **Funciona en el ordenador pero no en el móvil:** abre `http://IP-DEL-EQUIPO:3000` estando en la misma red; el servidor debe seguir corriendo en el ordenador.

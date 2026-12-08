@@ -1,8 +1,5 @@
 {
   "name": "Remix Huidu LED Wi-Fi Studio",
   "description": "Consola de control, simulador de matriz LED HUB75 e inspector del protocolo TCP/XML del SDK de Huidu por Wi-Fi.",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "requestFramePermissions": []
 }
