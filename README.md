@@ -102,10 +102,61 @@ NODE_ENV=production npm start
 
 Sin `NODE_ENV=production` el servidor arranca en modo desarrollo (Vite en middleware).
 
+## App Android (APK)
+
+La misma interfaz se puede empaquetar como **app Android autónoma** con [Capacitor](https://capacitorjs.com/): no necesita el servidor Express porque el I/O de sockets lo hace un **plugin nativo** (`HuiduLink`, Java) que envía y recibe UDP/TCP crudos igual que `server.ts`. Es la forma recomendada de usar la consola desde el móvil conectado al Wi‑Fi de la tarjeta.
+
+Cómo funciona la separación por plataforma:
+
+- En el **navegador**, `src/lib/huiduApi.ts` hace `fetch` a `/api/huidu/*` (lo resuelve el servidor).
+- En **Android**, la misma función reproduce esas operaciones en JS (construcción de tramas de `hd2020Protocol`) y usa el plugin nativo solo para el transporte.
+
+### Compilar el APK con GitHub Actions (sin instalar Android SDK)
+
+El repositorio incluye el workflow [.github/workflows/android.yml](.github/workflows/android.yml). Al hacer push a `main` (o lanzarlo a mano desde **Actions → Android APK → Run workflow**) genera un APK de depuración:
+
+1. Entra en la pestaña **Actions** del repositorio.
+2. Abre la última ejecución de **Android APK**.
+3. Descarga el artefacto **semaforo-huidu-debug** (contiene `app-debug.apk`).
+4. Cópialo al móvil e instálalo (activa antes «Instalar apps de origen desconocido»).
+
+El APK del workflow está firmado con la clave de depuración; sirve para probar y uso personal. Para publicarlo en Google Play necesitarías generar una **clave de firma** propia y un build `assembleRelease` firmado.
+
+### Compilar en local
+
+Necesitas **Android Studio** (o el SDK de Android + JDK 17):
+
+```bash
+npm run build          # genera dist/
+npx cap sync android   # copia dist/ y los plugins al proyecto Android
+npm run cap:open:android
+```
+
+Se abre el proyecto `android/` en Android Studio; desde ahí puedes **Run** en un móvil conectado o **Build → Build APK(s)**. Sin Android Studio:
+
+```bash
+cd android
+# Windows
+gradlew.bat assembleDebug
+# macOS / Linux
+./gradlew assembleDebug
+```
+
+El APK queda en `android/app/build/outputs/apk/debug/app-debug.apk`.
+
+### Notas de conexión en Android
+
+- El plugin ata el proceso a la red **Wi‑Fi** activa, así que funciona aunque el móvil tenga datos móviles encendidos.
+- Al conectar al AP de la tarjeta, Android puede avisar de que «no hay internet»; elige **Mantener Wi‑Fi** para que no conmute a datos móviles.
+- Solo se piden los permisos `INTERNET` y `ACCESS_NETWORK_STATE` (no hace falta ubicación).
+
 ## Estructura
 
-- `server.ts` — servidor Express con todas las operaciones de red (UDP/TCP) hacia la controladora.
+- `server.ts` — servidor Express con todas las operaciones de red (UDP/TCP) hacia la controladora (solo para la versión web).
+- `src/lib/huiduApi.ts` — capa única de acceso: `fetch` en web, plugin nativo en Android.
+- `src/lib/huiduLink.ts` — interfaz del plugin nativo Capacitor `HuiduLink`.
 - `src/` — interfaz React (estudio de programas, semáforo, previsualización, inspector de SDK).
+- `android/` — proyecto Android generado por Capacitor; el plugin de sockets está en `android/app/src/main/java/com/ajahuanex/semaforohuidu/HuiduLinkPlugin.java`.
 - `.huidu-ref/` — referencia del protocolo (Go/C) usada como documentación.
 
 ## Solución de problemas

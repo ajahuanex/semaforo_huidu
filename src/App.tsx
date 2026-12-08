@@ -26,6 +26,7 @@ import {
   hd2020CmdName,
   parseHD2020GuidHex,
 } from './lib/hd2020Protocol';
+import { huiduRequest } from './lib/huiduApi';
 import type {
   MatrixConfig,
   MatrixProgram,
@@ -185,20 +186,15 @@ export default function App() {
     setIsBusy(true);
     setFeedback(null);
     try {
-      const response = await fetch('/api/huidu/command', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ip: config.ip,
-          port: config.port,
-          xml,
-          mode: config.mode,
-          model: config.model,
-          width: config.width,
-          height: config.height,
-        }),
+      const data = await huiduRequest<ApiCommandResponse>('/api/huidu/command', {
+        ip: config.ip,
+        port: config.port,
+        xml,
+        mode: config.mode,
+        model: config.model,
+        width: config.width,
+        height: config.height,
       });
-      const data: ApiCommandResponse = await response.json();
       appendLogFrames(data, label);
 
       if (data.guid && data.guid !== '##GUID') {
@@ -230,18 +226,16 @@ export default function App() {
     setIsBusy(true);
     setFeedback(null);
     try {
-      const res = await fetch('/api/huidu/discover', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: config.mode, protocol: config.protocol, ip: config.ip }),
-      });
-      const data = await res.json();
-      setDiscoveredDevices(data.devices ?? []);
+      const data = await huiduRequest<{
+        devices?: Array<{ ip: string; port: number; model: string; deviceId: string; name: string }>;
+      }>('/api/huidu/discover', { mode: config.mode, protocol: config.protocol, ip: config.ip });
+      const devices = data.devices ?? [];
+      setDiscoveredDevices(devices);
       setFeedback({
         kind: 'ok',
         message:
-          (data.devices?.length ?? 0) > 0
-            ? `${data.devices.length} tarjeta(s) Huidu detectadas.`
+          devices.length > 0
+            ? `${devices.length} tarjeta(s) Huidu detectadas.`
             : 'Sin respuestas UDP en la subred local. Introduce la IP manualmente.',
       });
     } catch {
@@ -258,12 +252,7 @@ export default function App() {
       // La detección real solo existe para single-colour (LedArt, UDP 6101):
       // se sondea siempre ese puerto y, si responde, la app cambia sola de protocolo.
       const port = HD2020_PORT;
-      const res = await fetch('/api/huidu/probe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ip: config.ip, port, mode: config.mode }),
-      });
-      const data = (await res.json()) as {
+      const data = await huiduRequest<{
         ok: boolean;
         mode: 'tcp' | 'emulator';
         detected: 'hd2020' | 'unknown';
@@ -277,7 +266,7 @@ export default function App() {
         txFrames?: ApiCommandFrame[];
         rxFrames?: ApiCommandFrame[];
         error?: string;
-      };
+      }>('/api/huidu/probe', { ip: config.ip, port, mode: config.mode });
 
       appendLogFrames(
         { ok: data.ok, mode: data.mode ?? 'tcp', txFrames: data.txFrames, rxFrames: data.rxFrames },
@@ -331,19 +320,14 @@ export default function App() {
     setIsBusy(true);
     setFeedback(null);
     try {
-      const response = await fetch('/api/huidu/hd2020/command', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ip: config.ip,
-          port: config.port,
-          mode: config.mode,
-          guid: config.guid,
-          action,
-          ...extra,
-        }),
+      const data = await huiduRequest<ApiCommandResponse>('/api/huidu/hd2020/command', {
+        ip: config.ip,
+        port: config.port,
+        mode: config.mode,
+        guid: config.guid,
+        action,
+        ...extra,
       });
-      const data = (await response.json()) as ApiCommandResponse;
       appendLogFrames(data, label);
       setFeedback({
         kind: data.ok ? 'ok' : 'error',
@@ -410,35 +394,30 @@ export default function App() {
         return;
       }
 
-      const res = await fetch('/api/huidu/hd2020/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ip: config.ip,
-          port: config.port,
-          mode: config.mode,
-          guid: config.guid,
-          file: bytesToHexString(built.file),
-          width: config.width,
-          height: config.height,
-          brightness: config.brightness,
-          colorMode: built.colorMode,
-          // Ajusta geometría/color de la tarjeta solo si ya la detectamos y solo
-          // en envíos manuales. En los reenvíos de la transmisión en vivo (silent)
-          // NO se reenvía 0x13 SET_SCREEN_PARAMETER: reconfigurar la pantalla cada
-          // segundo reinicializa el panel y el contenido "se apaga"/parpadea con
-          // LEDs residuales a pleno brillo.
-          screenParams: !silent && config.colorMode !== undefined,
-        }),
-      });
-      const data = (await res.json()) as {
+      const data = await huiduRequest<{
         ok: boolean;
         bytes?: number;
         chunks?: number;
         error?: string;
         txFrames?: ApiCommandFrame[];
         rxFrames?: ApiCommandFrame[];
-      };
+      }>('/api/huidu/hd2020/upload', {
+        ip: config.ip,
+        port: config.port,
+        mode: config.mode,
+        guid: config.guid,
+        file: bytesToHexString(built.file),
+        width: config.width,
+        height: config.height,
+        brightness: config.brightness,
+        colorMode: built.colorMode,
+        // Ajusta geometría/color de la tarjeta solo si ya la detectamos y solo
+        // en envíos manuales. En los reenvíos de la transmisión en vivo (silent)
+        // NO se reenvía 0x13 SET_SCREEN_PARAMETER: reconfigurar la pantalla cada
+        // segundo reinicializa el panel y el contenido "se apaga"/parpadea con
+        // LEDs residuales a pleno brillo.
+        screenParams: !silent && config.colorMode !== undefined,
+      });
       if (!silent) {
         appendLogFrames({ ok: data.ok, mode: 'tcp', txFrames: data.txFrames, rxFrames: data.rxFrames }, label);
         setFeedback({
@@ -508,30 +487,25 @@ export default function App() {
         return;
       }
 
-      const res = await fetch('/api/huidu/hd2020/realtime', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ip: config.ip,
-          port: config.port,
-          mode: config.mode,
-          guid: config.guid,
-          width: config.width,
-          height: config.height,
-          planes,
-          bitmap: bytesToHexString(bitmap),
-          setup: opts.setup === true,
-          transferId: (nowMs & 0xffff) || 1,
-        }),
-      });
-      const data = (await res.json()) as {
+      const data = await huiduRequest<{
         ok: boolean;
         bytes?: number;
         chunks?: number;
         error?: string;
         txFrames?: ApiCommandFrame[];
         rxFrames?: ApiCommandFrame[];
-      };
+      }>('/api/huidu/hd2020/realtime', {
+        ip: config.ip,
+        port: config.port,
+        mode: config.mode,
+        guid: config.guid,
+        width: config.width,
+        height: config.height,
+        planes,
+        bitmap: bytesToHexString(bitmap),
+        setup: opts.setup === true,
+        transferId: (nowMs & 0xffff) || 1,
+      });
       if (!silent) {
         appendLogFrames({ ok: data.ok, mode: 'tcp', txFrames: data.txFrames, rxFrames: data.rxFrames }, label);
         setFeedback({

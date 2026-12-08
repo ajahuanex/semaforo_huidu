@@ -1,0 +1,8 @@
+{
+  "appId": "com.ajahuanex.semaforohuidu",
+  "appName": "Semáforo Huidu",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false
+  }
+}
