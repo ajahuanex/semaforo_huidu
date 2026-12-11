@@ -29,6 +29,7 @@ interface ProgramStudioProps {
   onDeleteZone: (id: string) => void;
   onUpdateZone: (id: string, patch: Partial<MatrixZone>) => void;
   onSendProgram: () => void;
+  onChangeScreenSize?: (width: number, height: number) => void;
   isSending: boolean;
   isLive: boolean;
   onToggleLive: () => void;
@@ -45,9 +46,14 @@ const COLOR_SWATCHES = [
 
 const EFFECT_OPTIONS: Array<{ value: TextEffectType; label: string }> = [
   { value: 'immediate', label: 'Estático (Inmediato)' },
+  { value: 'open_middle', label: 'Aparecer desde el centro' },
+  { value: 'close_middle', label: 'Cerrar hacia el centro' },
+  { value: 'open_vertical', label: 'Abrir vertical desde el centro' },
+  { value: 'bounce_top', label: 'Rebotar desde arriba' },
   { value: 'scroll_left', label: 'Desplazar Izquierda' },
   { value: 'scroll_right', label: 'Desplazar Derecha' },
   { value: 'scroll_up', label: 'Desplazar Arriba' },
+  { value: 'scroll_down', label: 'Desplazar Abajo' },
   { value: 'blink', label: 'Parpadeo' },
   { value: 'laser', label: 'Barrido Láser' },
 ];
@@ -72,6 +78,8 @@ const SIGNAL_OPTIONS: Array<{ value: SemaphoreSignal; label: string }> = [
   { value: 'turn_right', label: 'Giro ↱' },
   { value: 'ped_walk', label: 'Peatón caminando' },
   { value: 'ped_stop', label: 'Peatón parado' },
+  { value: 'face_angry', label: 'Carita enojada' },
+  { value: 'face_happy', label: 'Carita feliz' },
 ];
 
 export const ProgramStudio: React.FC<ProgramStudioProps> = ({
@@ -89,6 +97,7 @@ export const ProgramStudio: React.FC<ProgramStudioProps> = ({
   onDeleteZone,
   onUpdateZone,
   onSendProgram,
+  onChangeScreenSize,
   isSending,
   isLive,
   onToggleLive,
@@ -165,7 +174,7 @@ export const ProgramStudio: React.FC<ProgramStudioProps> = ({
       </div>
 
       {/* Program Metadata + Border */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
         <div>
           <label className="block text-xs text-slate-400 mb-1" htmlFor="prog-name">
             Nombre del Programa
@@ -194,7 +203,7 @@ export const ProgramStudio: React.FC<ProgramStudioProps> = ({
         </div>
         <div>
           <label className="block text-xs text-slate-400 mb-1" htmlFor="prog-effect">
-            Efecto de pantalla
+            Efecto de entrada
           </label>
           <select
             id="prog-effect"
@@ -209,25 +218,47 @@ export const ProgramStudio: React.FC<ProgramStudioProps> = ({
             ))}
           </select>
         </div>
-        <div className="flex items-end gap-3">
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pb-1.5">
-            <input
-              type="checkbox"
-              checked={activeProgram.borderEnabled}
-              onChange={(e) => onUpdateProgram({ borderEnabled: e.target.checked })}
-              className="rounded border-slate-600 bg-[#0B0F17] accent-sky-500"
-            />
-            Borde LED activo
+        <div>
+          <label className="block text-xs text-slate-400 mb-1" htmlFor="prog-exit-effect">
+            Efecto de salida
           </label>
-          {activeProgram.borderEnabled && (
-            <input
-              type="color"
-              value={activeProgram.borderColor}
-              onChange={(e) => onUpdateProgram({ borderColor: e.target.value })}
-              className="w-8 h-8 rounded border border-slate-700 bg-transparent cursor-pointer"
-              aria-label="Color de borde"
-            />
-          )}
+          <select
+            id="prog-exit-effect"
+            value={activeProgram.exitEffect ?? 'immediate'}
+            onChange={(e) => onUpdateProgram({ exitEffect: e.target.value as TextEffectType })}
+            className="w-full px-3 py-1.5 text-xs bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-sky-500"
+          >
+            {EFFECT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label className="block text-xs text-slate-400 mb-1" htmlFor="prog-border">
+            Borde LED
+          </label>
+          <div className="flex items-center gap-2">
+            <select
+              id="prog-border"
+              value={activeProgram.borderEnabled ? 'solid' : 'none'}
+              onChange={(e) => onUpdateProgram({ borderEnabled: e.target.value === 'solid' })}
+              className="flex-1 px-3 py-1.5 text-xs bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-sky-500"
+            >
+              <option value="none">Sin borde (por defecto)</option>
+              <option value="solid">Con borde LED</option>
+            </select>
+            {activeProgram.borderEnabled && (
+              <input
+                type="color"
+                value={activeProgram.borderColor}
+                onChange={(e) => onUpdateProgram({ borderColor: e.target.value })}
+                className="w-8 h-8 rounded border border-slate-700 bg-transparent cursor-pointer"
+                aria-label="Color de borde"
+              />
+            )}
+          </div>
         </div>
       </div>
 
@@ -401,6 +432,9 @@ export const ProgramStudio: React.FC<ProgramStudioProps> = ({
               {activeZone.type === 'semaphore' && (
                 <SemaphoreZoneControls
                   zone={activeZone}
+                  screenWidth={screenWidth}
+                  screenHeight={screenHeight}
+                  onChangeScreenSize={onChangeScreenSize}
                   onUpdate={(patch) => onUpdateZone(activeZone.id, patch)}
                 />
               )}
@@ -699,8 +733,11 @@ const CountdownZoneControls: React.FC<{
 
 const SemaphoreZoneControls: React.FC<{
   zone: SemaphoreZoneConfig;
+  screenWidth: number;
+  screenHeight: number;
+  onChangeScreenSize?: (width: number, height: number) => void;
   onUpdate: (patch: Partial<SemaphoreZoneConfig>) => void;
-}> = ({ zone, onUpdate }) => (
+}> = ({ zone, screenWidth, screenHeight, onChangeScreenSize, onUpdate }) => (
   <div className="space-y-3">
     <p className="text-[11px] text-slate-500">
       Ciclo continuo rojo → verde → amarillo. El ciclo arranca al iniciar la transmisión en vivo.
@@ -852,14 +889,151 @@ const SemaphoreZoneControls: React.FC<{
           </div>
         ))}
       </div>
-      <button
-        type="button"
-        onClick={() => onUpdate({ signalRed: 'ped_stop', signalYellow: 'warning', signalGreen: 'ped_walk' })}
-        className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-slate-700 bg-[#0B0F17] text-slate-200 hover:border-sky-500/60 transition-colors"
-      >
-        Set peatonal
-        <span className="text-slate-500 ml-1.5">rojo = parado · verde = caminando</span>
-      </button>
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => onUpdate({ signalRed: 'ped_stop', signalYellow: 'warning', signalGreen: 'ped_walk' })}
+          className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-slate-700 bg-[#0B0F17] text-slate-200 hover:border-sky-500/60 transition-colors"
+        >
+          Set peatonal
+          <span className="text-slate-500 ml-1.5">rojo = parado · verde = caminando</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onUpdate({ signalRed: 'face_angry', signalYellow: 'warning', signalGreen: 'face_happy' })}
+          className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-slate-700 bg-[#0B0F17] text-slate-200 hover:border-sky-500/60 transition-colors"
+        >
+          Set caritas
+          <span className="text-slate-500 ml-1.5">rojo = enojada · verde = feliz</span>
+        </button>
+      </div>
+    </div>
+    <div className="space-y-3">
+      <span className="block text-[11px] text-slate-400">Orientación, forma, puntito y efectos</span>
+      <div className="flex flex-wrap gap-1.5">
+        {(
+          [
+            { id: 'auto', label: 'Orientación auto' },
+            { id: 'horizontal', label: 'Horizontal' },
+            { id: 'vertical', label: 'Vertical' },
+          ] as const
+        ).map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => {
+              if (opt.id === 'vertical') {
+                const nextW = Math.min(screenWidth, screenHeight);
+                const nextH = Math.max(screenWidth, screenHeight);
+                if (onChangeScreenSize && (nextW !== screenWidth || nextH !== screenHeight)) {
+                  onChangeScreenSize(nextW, nextH);
+                }
+                onUpdate({ orientation: 'vertical', x: 0, y: 0, width: nextW, height: nextH, countdownSize: nextH });
+              } else if (opt.id === 'horizontal') {
+                const nextW = Math.max(screenWidth, screenHeight);
+                const nextH = Math.min(screenWidth, screenHeight);
+                if (onChangeScreenSize && (nextW !== screenWidth || nextH !== screenHeight)) {
+                  onChangeScreenSize(nextW, nextH);
+                }
+                onUpdate({ orientation: 'horizontal', x: 0, y: 0, width: nextW, height: nextH, countdownSize: nextH });
+              } else {
+                onUpdate({ orientation: 'auto', x: 0, y: 0, width: screenWidth, height: screenHeight, countdownSize: screenHeight });
+              }
+            }}
+            className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
+              (zone.orientation ?? 'auto') === opt.id
+                ? 'border-sky-500 bg-sky-500/15 text-sky-300'
+                : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+            }`}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {(
+          [
+            { id: 'circle', label: 'Círculo' },
+            { id: 'square', label: 'Cuadrado 32×32' },
+            { id: 'rounded', label: 'Cuadrado redondeado' },
+          ] as const
+        ).map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => onUpdate({ lampShape: opt.id })}
+            className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
+              (zone.lampShape ?? 'circle') === opt.id
+                ? 'border-sky-500 bg-sky-500/15 text-sky-300'
+                : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+            }`}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={Boolean(zone.offCenterDot)}
+          onChange={(e) => onUpdate({ offCenterDot: e.target.checked })}
+          className="rounded border-slate-600 bg-[#111827] accent-sky-500"
+        />
+        Dejar puntito central de su color cuando estén apagadas
+      </label>
+      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={Boolean(zone.lampFaces)}
+          onChange={(e) => onUpdate({ lampFaces: e.target.checked })}
+          className="rounded border-slate-600 bg-[#111827] accent-sky-500"
+        />
+        Caritas simples dentro de los focos (enojada en rojo · feliz en verde)
+      </label>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div>
+          <label className="block text-[11px] text-slate-400 mb-1">Efecto de entrada</label>
+          <select
+            value={zone.entryEffect ?? 'immediate'}
+            onChange={(e) => onUpdate({ entryEffect: e.target.value as TextEffectType })}
+            className="w-full px-2.5 py-1.5 text-xs bg-[#111827] border border-slate-700 rounded-lg text-slate-100"
+          >
+            {EFFECT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label className="block text-[11px] text-slate-400 mb-1">Efecto de salida</label>
+          <select
+            value={zone.exitEffect ?? 'immediate'}
+            onChange={(e) => onUpdate({ exitEffect: e.target.value as TextEffectType })}
+            className="w-full px-2.5 py-1.5 text-xs bg-[#111827] border border-slate-700 rounded-lg text-slate-100"
+          >
+            {EFFECT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label className="block text-[11px] text-slate-400 mb-1">
+            Tiempo de efecto ({zone.effectDurationMs ?? 500} ms)
+          </label>
+          <input
+            type="range"
+            min={150}
+            max={1200}
+            step={50}
+            value={zone.effectDurationMs ?? 500}
+            onChange={(e) => onUpdate({ effectDurationMs: Number(e.target.value) })}
+            className="w-full accent-sky-500 mt-1.5"
+          />
+        </div>
+      </div>
     </div>
     <div className="space-y-2">
       <span className="block text-[11px] text-slate-400">Color de las lámparas</span>

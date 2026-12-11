@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Angry,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -14,16 +15,20 @@ import {
   Radio,
   RotateCcw,
   Send,
+  Smile,
   Trash2,
   TriangleAlert,
   X,
 } from 'lucide-react';
-import type { MatrixProgram, MatrixZone, SemaphoreSignal, SemaphoreZoneConfig } from '../types/huidu';
+import type { MatrixProgram, MatrixZone, SemaphoreSignal, SemaphoreZoneConfig, TextEffectType } from '../types/huidu';
 import {
   SEMAPHORE_COLORS,
   SEMAPHORE_SIGNAL_DEFAULT,
+  easeOutBounce,
+  isSemaphoreVertical,
   semaphoreLampColor,
   semaphoreState,
+  semaphoreTransitionSec,
   sevenSegmentSegments,
 } from '../lib/hd2020Render';
 
@@ -31,6 +36,8 @@ interface SemaphoreStudioProps {
   screenWidth: number;
   screenHeight: number;
   program: MatrixProgram;
+  onChangeScreenSize?: (width: number, height: number) => void;
+  onUpdateProgram: (patch: Partial<MatrixProgram>) => void;
   onAddZone: (type: 'semaphore') => void;
   onUpdateZone: (id: string, patch: Partial<MatrixZone>) => void;
   onDeleteZone: (id: string) => void;
@@ -72,6 +79,8 @@ const SIGNAL_OPTIONS: Array<{ value: SemaphoreSignal; label: string }> = [
   { value: 'turn_right', label: 'Giro ↱' },
   { value: 'ped_walk', label: 'Peatón caminando' },
   { value: 'ped_stop', label: 'Peatón parado' },
+  { value: 'face_angry', label: 'Carita enojada' },
+  { value: 'face_happy', label: 'Carita feliz' },
 ];
 
 /** Icono lucide correspondiente a cada figura (para la previsualización). */
@@ -88,17 +97,35 @@ const SIGNAL_ICON: Record<SemaphoreSignal, React.ComponentType<React.SVGProps<SV
   turn_right: CornerUpRight,
   ped_walk: Footprints,
   ped_stop: PersonStanding,
+  face_angry: Angry,
+  face_happy: Smile,
 };
 
-/** Posición relativa de cada segmento ('a'..'g') dentro de un dígito. */
+/** Opciones de efecto de entrada / salida del semáforo (§7.7). */
+const TRANSITION_EFFECT_OPTIONS: Array<{ value: TextEffectType; label: string }> = [
+  { value: 'immediate', label: 'Sin efecto (inmediato)' },
+  { value: 'open_middle', label: 'Aparecer desde el centro' },
+  { value: 'close_middle', label: 'Cerrar hacia el centro' },
+  { value: 'open_vertical', label: 'Abrir vertical desde el centro' },
+  { value: 'bounce_top', label: 'Rebotar desde arriba' },
+  { value: 'scroll_left', label: 'Desplazar ←' },
+  { value: 'scroll_right', label: 'Desplazar →' },
+  { value: 'scroll_up', label: 'Desplazar ↑' },
+  { value: 'scroll_down', label: 'Desplazar ↓' },
+  { value: 'laser', label: 'Barrido láser' },
+  { value: 'blink', label: 'Parpadeo' },
+];
+
+/** Posición relativa de cada segmento ('a'..'g') dentro de un dígito,
+ *  conectando las esquinas sin vacíos innecesarios. */
 const SEVENSEG_POS: Record<string, React.CSSProperties> = {
-  a: { top: 0, left: '12%', width: '76%', height: '15%' },
-  b: { top: '8%', right: 0, width: '15%', height: '40%' },
-  c: { bottom: '8%', right: 0, width: '15%', height: '40%' },
-  d: { bottom: 0, left: '12%', width: '76%', height: '15%' },
-  e: { bottom: '8%', left: 0, width: '15%', height: '40%' },
-  f: { top: '8%', left: 0, width: '15%', height: '40%' },
-  g: { top: '42.5%', left: '12%', width: '76%', height: '15%' },
+  a: { top: 0, left: 0, width: '100%', height: '15%' },
+  b: { top: 0, right: 0, width: '16%', height: '57.5%' },
+  c: { bottom: 0, right: 0, width: '16%', height: '57.5%' },
+  d: { bottom: 0, left: 0, width: '100%', height: '15%' },
+  e: { bottom: 0, left: 0, width: '16%', height: '57.5%' },
+  f: { top: 0, left: 0, width: '16%', height: '57.5%' },
+  g: { top: '42.5%', left: 0, width: '100%', height: '15%' },
 };
 
 /** Número en estilo display de 7 segmentos (previsualización). El color es el de
@@ -134,14 +161,14 @@ const SevenSegmentNumber: React.FC<{ text: string; color: string; height: number
             // se vea más pequeño y descompensado que el resto de dígitos.
             const pos =
               ch === '1' && seg === 'b'
-                ? { top: '8%', left: '42.5%', width: '15%', height: '40%' }
+                ? { top: 0, left: '42%', width: '16%', height: '57.5%' }
                 : ch === '1' && seg === 'c'
-                  ? { bottom: '8%', left: '42.5%', width: '15%', height: '40%' }
+                  ? { bottom: 0, left: '42%', width: '16%', height: '57.5%' }
                   : SEVENSEG_POS[seg];
             return (
               <div
                 key={seg}
-                className="absolute rounded-[1px] transition-colors duration-200"
+                className="absolute transition-colors duration-200"
                 style={{
                   ...pos,
                   backgroundColor: isOn ? color : '#1B212C',
@@ -160,6 +187,8 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
   screenWidth,
   screenHeight,
   program,
+  onChangeScreenSize,
+  onUpdateProgram,
   onAddZone,
   onUpdateZone,
   onDeleteZone,
@@ -174,7 +203,7 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
   const cycleStartRef = useRef<number>(Date.now());
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 200);
+    const id = window.setInterval(() => setNowMs(Date.now()), 50);
     return () => window.clearInterval(id);
   }, []);
 
@@ -198,16 +227,31 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
 
   const total = zone ? zone.redSeconds + zone.greenSeconds + zone.yellowSeconds : 1;
   const cyclePos = zone ? (elapsedSec % total) / total : 0;
+  const isVertical = zone ? isSemaphoreVertical(zone) : false;
+
+  // Congela el contador en el máximo al entrar y en "01" al salir.
+  const entryEff = zone?.entryEffect ?? 'immediate';
+  const exitEff = zone?.exitEffect ?? 'immediate';
+  const curPhaseDur = zone
+    ? Math.max(1, state.phase === 'red' ? zone.redSeconds : state.phase === 'green' ? zone.greenSeconds : zone.yellowSeconds)
+    : 1;
+  const curPhaseElapsed = Math.max(0, curPhaseDur - state.remaining);
+  const curTransIn = zone ? semaphoreTransitionSec(zone, curPhaseDur, entryEff) : 0.5;
+  const curTransOut = zone ? semaphoreTransitionSec(zone, curPhaseDur, exitEff) : 0.5;
+  const inEntryPreview = entryEff !== 'immediate' && curPhaseElapsed < curTransIn;
+  const inExitPreview = !inEntryPreview && exitEff !== 'immediate' && state.remaining < curTransOut;
+  const curTransSec = inEntryPreview ? curTransIn : curTransOut;
 
   // Texto y alto del contador para la previsualización (refleja el tamaño real).
-  const remainingInt = Math.ceil(state.remaining);
+  const remainingInt = inEntryPreview ? curPhaseDur : inExitPreview ? 1 : Math.ceil(state.remaining);
   const cdFormat = zone?.countdownFormat ?? 'seconds';
   const cdText =
     cdFormat === 'mm:ss'
       ? `${String(Math.floor(remainingInt / 60)).padStart(2, '0')}:${String(remainingInt % 60).padStart(2, '0')}`
       : String(remainingInt).padStart(2, '0');
+  const cdMaxPreview = isVertical ? 34 : 46;
   const cdPreviewH = zone
-    ? Math.max(14, Math.min(46, 46 * ((zone.countdownSize ?? zone.height) / Math.max(1, zone.height))))
+    ? Math.max(14, Math.min(cdMaxPreview, cdMaxPreview * ((zone.countdownSize ?? zone.height) / Math.max(1, zone.height))))
     : 24;
 
   // Figura del módulo 6 según la fase activa.
@@ -219,6 +263,53 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
         : zone.signalYellow ?? SEMAPHORE_SIGNAL_DEFAULT.yellow
     : 'stop';
   const ActiveSignalIcon = SIGNAL_ICON[activeSignal];
+  const walkStep = Math.floor(elapsedSec * 2) % 2;
+
+  // Estilo de transición de entrada/salida para la previsualización en vivo.
+  const previewTransitionStyle = (() => {
+    if (!zone) return {};
+    if (entryEff === 'immediate' && exitEff === 'immediate') return {};
+    let eff: TextEffectType = 'immediate';
+    let dir: 'in' | 'out' = 'in';
+    let progress = 1;
+    if (inEntryPreview) {
+      eff = entryEff;
+      dir = 'in';
+      progress = Math.max(0, Math.min(1, curPhaseElapsed / curTransSec));
+    } else if (inExitPreview) {
+      eff = exitEff;
+      dir = 'out';
+      progress = Math.max(0, Math.min(1, (curTransSec - state.remaining) / curTransSec));
+    }
+    if (eff === 'immediate') return {};
+    if (eff === 'blink') {
+      const t = dir === 'in' ? curPhaseElapsed : state.remaining;
+      return { opacity: Math.floor(t * 14) % 2 === 1 ? 0.1 : 1 };
+    }
+    if (eff === 'laser') {
+      const pct = Math.round((dir === 'in' ? progress : 1 - progress) * 100);
+      return { clipPath: dir === 'in' ? `inset(0 ${100 - pct}% 0 0)` : `inset(0 0 0 ${100 - pct}%)` };
+    }
+    if (eff === 'open_middle' || eff === 'close_middle') {
+      const pct = Math.round((dir === 'in' ? progress : 1 - progress) * 75);
+      return { clipPath: `circle(${pct}% at 50% 50%)` };
+    }
+    if (eff === 'open_vertical') {
+      const openPct = Math.round((dir === 'in' ? progress : 1 - progress) * 50);
+      const insetY = Math.max(0, 50 - openPct);
+      return { clipPath: `inset(${insetY}% 0 ${insetY}% 0)` };
+    }
+    if (eff === 'bounce_top') {
+      const pct = dir === 'in' ? -(1 - easeOutBounce(progress)) * 100 : -easeOutBounce(progress) * 100;
+      return { transform: `translateY(${pct}%)` };
+    }
+    const factor = (dir === 'in' ? 1 - progress : -progress) * 100;
+    if (eff === 'scroll_left') return { transform: `translateX(${factor}%)` };
+    if (eff === 'scroll_right') return { transform: `translateX(${-factor}%)` };
+    if (eff === 'scroll_up') return { transform: `translateY(${factor}%)` };
+    if (eff === 'scroll_down') return { transform: `translateY(${-factor}%)` };
+    return {};
+  })();
 
   const lampColorSwatches: Array<{ key: 'redColor' | 'amberColor' | 'greenColor'; label: string; def: string }> = [
     { key: 'redColor', label: 'Rojo', def: SEMAPHORE_COLORS.red },
@@ -311,44 +402,138 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Live lamp visualization */}
           <div className="lg:col-span-5 bg-[#111827] border border-slate-800 rounded-xl p-5 flex flex-col items-center gap-5">
-            {/* Rejilla del panel: 6 módulos de 32×32 (3 focos + contador + figura) */}
-            <div className="w-full bg-[#07090D] border-4 border-[#1D2432] rounded-2xl p-3">
-              <div className="flex gap-1.5 h-16">
-                {LAMP_ORDER.map((lamp) => {
-                  const active = lamp.key === state.phase;
-                  const on = semaphoreLampColor(zone, lamp.key);
-                  return (
-                    <div key={lamp.key} className="flex-1 flex items-center justify-center">
-                      <div
-                        className="w-10 h-10 rounded-full border transition-all duration-200"
-                        style={{
-                          backgroundColor: active ? on : '#161B24',
-                          borderColor: active ? on : '#232B38',
-                          boxShadow: active ? `0 0 18px ${on}aa` : 'none',
-                        }}
-                        aria-label={lamp.label}
-                      />
-                    </div>
-                  );
-                })}
-                <div className="flex-[2] flex items-center justify-center border-l border-slate-800">
+            {/* Rejilla del panel: horizontal o vertical (3 focos + contador + figura) */}
+            <div
+              className={`${
+                isVertical ? 'w-32 mx-auto' : 'w-full'
+              } bg-[#07090D] border-4 border-[#1D2432] rounded-2xl p-3 overflow-hidden`}
+              style={
+                program.borderEnabled
+                  ? { boxShadow: `inset 0 0 0 2px ${program.borderColor || '#FFFFFF'}` }
+                  : undefined
+              }
+            >
+              <div className={isVertical ? 'flex flex-col gap-2' : 'flex gap-1.5 h-16'}>
+                <div className={isVertical ? 'flex flex-col gap-2' : 'flex-[3] flex gap-1.5'}>
+                  {LAMP_ORDER.map((lamp) => {
+                    const active = lamp.key === state.phase;
+                    const on = semaphoreLampColor(zone, lamp.key);
+                    const shape = zone.lampShape ?? 'circle';
+                    const shapeClass = isVertical
+                      ? shape === 'square'
+                        ? 'w-16 h-16 rounded-none border-0'
+                        : shape === 'rounded'
+                          ? 'w-16 h-16 rounded-lg border-0'
+                          : 'w-16 h-16 rounded-full border'
+                      : shape === 'square'
+                        ? 'w-full h-full rounded-none border-0'
+                        : shape === 'rounded'
+                          ? 'w-full h-full rounded-lg border-0'
+                          : 'w-11 h-11 rounded-full border';
+                    return (
+                      <div key={lamp.key} className="flex-1 flex items-center justify-center overflow-hidden">
+                        <div
+                          className={`relative flex items-center justify-center transition-colors duration-150 ${shapeClass}`}
+                          style={{
+                            ...(active ? previewTransitionStyle : {}),
+                            backgroundColor: active ? on : '#161B24',
+                            borderColor: active ? on : '#232B38',
+                            boxShadow: active ? `0 0 18px ${on}aa` : 'none',
+                          }}
+                          aria-label={lamp.label}
+                        >
+                          {!active && zone.offCenterDot && (
+                            <span
+                              className="w-1 h-1 rounded-full"
+                              style={{ backgroundColor: on, boxShadow: `0 0 4px ${on}` }}
+                            />
+                          )}
+                          {active && zone.lampFaces && (
+                            <svg viewBox="0 0 32 32" className="w-4/5 h-4/5" fill="none" stroke="#000000" strokeWidth="1.7" strokeLinecap="round">
+                              {lamp.key === 'red' ? (
+                                <>
+                                  <path d="M8 9 L13 12" />
+                                  <path d="M24 9 L19 12" />
+                                  <circle cx="11" cy="14.5" r="1.2" fill="#000000" stroke="none" />
+                                  <circle cx="21" cy="14.5" r="1.2" fill="#000000" stroke="none" />
+                                  <path d="M10 23 Q16 18.5 22 23" />
+                                </>
+                              ) : lamp.key === 'green' ? (
+                                <>
+                                  <path d="M11 9.5 L11 13.5" />
+                                  <path d="M21 9.5 L21 13.5" />
+                                  <path d="M9.5 19 Q16 24 22.5 19" />
+                                </>
+                              ) : (
+                                <>
+                                  <path d="M11 10 L11 14" />
+                                  <path d="M21 10 L21 14" />
+                                  <path d="M10 21 L22 21" />
+                                </>
+                              )}
+                            </svg>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div
+                  className={
+                    isVertical
+                      ? 'flex items-center justify-center border-t border-slate-800 pt-2'
+                      : 'flex-[2] flex items-center justify-center border-l border-slate-800'
+                  }
+                >
                   {zone.showCountdown ? (
                     (zone.countdownStyle ?? 'seven') === 'solid' ? (
                       <span
-                        className="font-mono font-bold tabular-nums leading-none"
-                        style={{ color: phaseColor, fontSize: cdPreviewH }}
+                        className="font-sans font-extrabold tracking-tighter tabular-nums leading-none"
+                        style={{ color: phaseColor, fontSize: Math.min(isVertical ? 34 : 46, cdPreviewH * 0.92) }}
                       >
                         {cdText}
                       </span>
                     ) : (
-                      <SevenSegmentNumber text={cdText} color={phaseColor} height={cdPreviewH} />
+                      <SevenSegmentNumber
+                        text={cdText}
+                        color={phaseColor}
+                        height={Math.min(isVertical ? 34 : 46, cdPreviewH)}
+                      />
                     )
                   ) : (
                     <span className="text-[10px] text-slate-600">contador off</span>
                   )}
                 </div>
-                <div className="flex-1 flex items-center justify-center border-l border-slate-800">
-                  <ActiveSignalIcon className="w-7 h-7" color={phaseColor} />
+                <div
+                  className={
+                    isVertical
+                      ? 'flex items-center justify-center border-t border-slate-800 pt-2 h-16'
+                      : 'flex-1 flex items-center justify-center border-l border-slate-800'
+                  }
+                >
+                  {activeSignal === 'ped_walk' ? (
+                    <svg viewBox="0 0 32 32" className={isVertical ? 'w-12 h-12' : 'w-9 h-9'} fill="none" stroke={phaseColor} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                      <circle cx="17" cy="5.5" r="2.6" fill={phaseColor} stroke="none" />
+                      <path d="M16.5 9 L15 18" />
+                      {walkStep === 0 ? (
+                        <>
+                          <path d="M16 11 L10.5 15.5" />
+                          <path d="M16 11 L21.5 14" />
+                          <path d="M15 18 L10 28" />
+                          <path d="M15 18 L21.5 23.5 L23 28" />
+                        </>
+                      ) : (
+                        <>
+                          <path d="M16 11 L20.5 15.5" />
+                          <path d="M16 11 L11 14" />
+                          <path d="M15 18 L20.5 28" />
+                          <path d="M15 18 L11 23 L9.5 27.5" />
+                        </>
+                      )}
+                    </svg>
+                  ) : (
+                    <ActiveSignalIcon className={isVertical ? 'w-11 h-11' : 'w-7 h-7'} color={phaseColor} />
+                  )}
                 </div>
               </div>
             </div>
@@ -362,7 +547,7 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
                 {PHASE_LABEL[state.phase]}
               </p>
               <p className="text-[11px] text-slate-500 mt-1">
-                6 módulos de 32×32 · focos + contador + figura
+                {isVertical ? 'Semáforo vertical · focos + contador + peatón' : '6 módulos de 32×32 · focos + contador + figura'}
               </p>
             </div>
 
@@ -598,20 +783,191 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
                     </div>
                   ))}
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    update({ signalRed: 'ped_stop', signalYellow: 'warning', signalGreen: 'ped_walk' })
-                  }
-                  className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-slate-700 bg-[#0B0F17] text-slate-200 hover:border-sky-500/60 transition-colors"
-                >
-                  Set peatonal
-                  <span className="text-slate-500 ml-1.5">rojo = parado · verde = caminando</span>
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      update({ signalRed: 'ped_stop', signalYellow: 'warning', signalGreen: 'ped_walk' })
+                    }
+                    className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-slate-700 bg-[#0B0F17] text-slate-200 hover:border-sky-500/60 transition-colors"
+                  >
+                    Set peatonal
+                    <span className="text-slate-500 ml-1.5">rojo = parado · verde = caminando</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextW = screenWidth > screenHeight ? screenHeight : screenWidth;
+                      const nextH = screenWidth > screenHeight ? screenWidth : screenHeight;
+                      if (onChangeScreenSize && (nextW !== screenWidth || nextH !== screenHeight)) {
+                        onChangeScreenSize(nextW, nextH);
+                      }
+                      update({
+                        orientation: 'vertical',
+                        x: 0,
+                        y: 0,
+                        width: nextW,
+                        height: nextH,
+                        countdownSize: nextH,
+                        signalRed: 'ped_stop',
+                        signalYellow: 'warning',
+                        signalGreen: 'ped_walk',
+                      });
+                    }}
+                    className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-emerald-500/50 bg-emerald-500/10 text-emerald-200 hover:border-emerald-400 transition-colors"
+                  >
+                    Vertical peatonal
+                    <span className="text-emerald-300/70 ml-1.5">vertical + personita caminando en verde</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      update({ signalRed: 'face_angry', signalYellow: 'warning', signalGreen: 'face_happy' })
+                    }
+                    className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-slate-700 bg-[#0B0F17] text-slate-200 hover:border-sky-500/60 transition-colors"
+                  >
+                    Set caritas
+                    <span className="text-slate-500 ml-1.5">rojo = enojada · verde = feliz</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="space-y-2 pt-1 border-t border-slate-800">
-                <span className="block text-[11px] text-slate-400">Color de las lámparas</span>
+              <div className="space-y-3 pt-1 border-t border-slate-800">
+                <span className="block text-[11px] text-slate-400">Orientación, lámparas y borde</span>
+                <div>
+                  <span className="block text-[11px] text-slate-400 mb-1.5">Orientación del semáforo</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'auto', label: 'Automática' },
+                        { id: 'horizontal', label: 'Horizontal' },
+                        { id: 'vertical', label: 'Vertical' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          if (opt.id === 'vertical') {
+                            const nextW = Math.min(screenWidth, screenHeight);
+                            const nextH = Math.max(screenWidth, screenHeight);
+                            if (onChangeScreenSize && (nextW !== screenWidth || nextH !== screenHeight)) {
+                              onChangeScreenSize(nextW, nextH);
+                            }
+                            update({
+                              orientation: 'vertical',
+                              x: 0,
+                              y: 0,
+                              width: nextW,
+                              height: nextH,
+                              countdownSize: nextH,
+                            });
+                          } else if (opt.id === 'horizontal') {
+                            const nextW = Math.max(screenWidth, screenHeight);
+                            const nextH = Math.min(screenWidth, screenHeight);
+                            if (onChangeScreenSize && (nextW !== screenWidth || nextH !== screenHeight)) {
+                              onChangeScreenSize(nextW, nextH);
+                            }
+                            update({
+                              orientation: 'horizontal',
+                              x: 0,
+                              y: 0,
+                              width: nextW,
+                              height: nextH,
+                              countdownSize: nextH,
+                            });
+                          } else {
+                            update({
+                              orientation: 'auto',
+                              x: 0,
+                              y: 0,
+                              width: screenWidth,
+                              height: screenHeight,
+                              countdownSize: screenHeight,
+                            });
+                          }
+                        }}
+                        className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
+                          (zone.orientation ?? 'auto') === opt.id
+                            ? 'border-sky-500 bg-sky-500/15 text-sky-300'
+                            : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <span className="block text-[11px] text-slate-400 mb-1.5">Forma de cada color</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(
+                        [
+                          { id: 'circle', label: 'Círculo' },
+                          { id: 'square', label: 'Cuadrado 32×32' },
+                          { id: 'rounded', label: 'Cuadrado redondeado' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => update({ lampShape: opt.id })}
+                          className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
+                            (zone.lampShape ?? 'circle') === opt.id
+                              ? 'border-sky-500 bg-sky-500/15 text-sky-300'
+                              : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="block text-[11px] text-slate-400 mb-1.5">Borde del panel</span>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={program.borderEnabled ? 'solid' : 'none'}
+                        onChange={(e) => onUpdateProgram({ borderEnabled: e.target.value === 'solid' })}
+                        className="flex-1 px-2.5 py-1.5 text-xs bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-sky-500"
+                      >
+                        <option value="none">Sin borde (por defecto)</option>
+                        <option value="solid">Con borde LED</option>
+                      </select>
+                      {program.borderEnabled && (
+                        <input
+                          type="color"
+                          value={program.borderColor}
+                          onChange={(e) => onUpdateProgram({ borderColor: e.target.value })}
+                          className="w-8 h-8 rounded border border-slate-700 bg-[#0B0F17] cursor-pointer"
+                          aria-label="Color de borde"
+                        />
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(zone.offCenterDot)}
+                    onChange={(e) => update({ offCenterDot: e.target.checked })}
+                    className="rounded border-slate-600 bg-[#0B0F17] accent-sky-500"
+                  />
+                  Dejar un puntito central de su color cuando estén apagadas
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(zone.lampFaces)}
+                    onChange={(e) => update({ lampFaces: e.target.checked })}
+                    className="rounded border-slate-600 bg-[#0B0F17] accent-sky-500"
+                  />
+                  Caritas simples dentro de los focos (enojada en rojo · feliz en verde)
+                </label>
+
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   {lampColorSwatches.map((item) => (
                     <label key={item.key} className="flex items-center gap-2 text-[11px] text-slate-300">
@@ -627,6 +983,59 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
                     </label>
                   ))}
                 </div>
+              </div>
+
+              <div className="space-y-2 pt-1 border-t border-slate-800">
+                <span className="block text-[11px] text-slate-400">Efectos de entrada y salida (solo focos, &lt; 1 s)</span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Entrada</label>
+                    <select
+                      value={zone.entryEffect ?? 'immediate'}
+                      onChange={(e) => update({ entryEffect: e.target.value as TextEffectType })}
+                      className="w-full px-2.5 py-1.5 text-xs bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-sky-500"
+                    >
+                      {TRANSITION_EFFECT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Salida</label>
+                    <select
+                      value={zone.exitEffect ?? 'immediate'}
+                      onChange={(e) => update({ exitEffect: e.target.value as TextEffectType })}
+                      className="w-full px-2.5 py-1.5 text-xs bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-sky-500"
+                    >
+                      {TRANSITION_EFFECT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Tiempo de efecto ({zone.effectDurationMs ?? 500} ms)
+                    </label>
+                    <input
+                      type="range"
+                      min={150}
+                      max={1200}
+                      step={50}
+                      value={zone.effectDurationMs ?? 500}
+                      onChange={(e) => update({ effectDurationMs: Number(e.target.value) })}
+                      className="w-full accent-sky-500 mt-1.5"
+                    />
+                  </div>
+                </div>
+                <p className="text-[10px] text-slate-500">
+                  Durante el efecto de entrada de los focos, el contador inicial permanece paralizado y luego descuenta
+                  sincronizado. Para animaciones de salida y curvas exactas &lt; 1 s, usa también{' '}
+                  <strong>Transmitir en vivo</strong>.
+                </p>
               </div>
             </div>
 

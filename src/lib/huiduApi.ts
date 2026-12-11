@@ -223,6 +223,7 @@ async function localDiscover(body: Body): Promise<unknown> {
       name: model,
       width: params && params.viewportWidth > 0 ? params.viewportWidth : undefined,
       height: params && params.viewportHeight > 0 ? params.viewportHeight : undefined,
+      colorMode: params?.colorMode,
     });
   }
   return { ok: true, mode: 'tcp', devices };

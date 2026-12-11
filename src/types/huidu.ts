@@ -43,6 +43,11 @@ export type TextEffectType =
   | 'scroll_left'
   | 'scroll_right'
   | 'scroll_up'
+  | 'scroll_down'
+  | 'open_middle'
+  | 'close_middle'
+  | 'open_vertical'
+  | 'bounce_top'
   | 'blink'
   | 'laser';
 
@@ -135,7 +140,9 @@ export type SemaphoreSignal =
   | 'turn_left'
   | 'turn_right'
   | 'ped_walk'
-  | 'ped_stop';
+  | 'ped_stop'
+  | 'face_angry'
+  | 'face_happy';
 
 /** Zona de semáforo: el panel se divide en 6 módulos de 32×32. Módulos 1-3 =
  *  3 lámparas (rojo/amarillo/verde), módulos 4-5 = contador de la fase, módulo 6
@@ -149,6 +156,8 @@ export interface SemaphoreZoneConfig {
   y: number;
   width: number;
   height: number;
+  /** Orientación del semáforo: 'auto' (vertical si alto > ancho), 'horizontal' o 'vertical'. */
+  orientation?: 'auto' | 'horizontal' | 'vertical';
   /** Duración de la fase roja en segundos. */
   redSeconds: number;
   /** Duración de la fase amarilla en segundos. */
@@ -178,6 +187,20 @@ export interface SemaphoreZoneConfig {
   amberColor?: string;
   /** Color de la lámpara verde. Por defecto verde semáforo. */
   greenColor?: string;
+  /** Forma de las lámparas: círculo (por defecto), cuadrado 32×32 o cuadrado redondeado. */
+  lampShape?: 'circle' | 'square' | 'rounded';
+  /** Cuando una lámpara está apagada, deja un puntito central en su color. */
+  offCenterDot?: boolean;
+  /** Dibuja líneas simples de ojos y boca dentro del foco encendido (enojado en rojo, feliz en verde). */
+  lampFaces?: boolean;
+  /** Efecto de entrada del semáforo (§7.7). Por defecto 'immediate' (sin efecto). */
+  entryEffect?: TextEffectType;
+  /** Efecto de salida del semáforo (§7.7). Por defecto 'immediate' (sin efecto). */
+  exitEffect?: TextEffectType;
+  /** Duración del efecto de entrada/salida en milisegundos (< 1000 ms). Por defecto 450 ms. */
+  effectDurationMs?: number;
+  /** Velocidad heredada de los efectos de entrada/salida (1 rápida .. 10 lenta). */
+  effectSpeed?: number;
 }
 
 export type MatrixZone =
@@ -194,9 +217,11 @@ export interface MatrixProgram {
   durationSec: number;
   borderEnabled: boolean;
   borderColor: string;
-  /** Efecto aplicado a la pantalla completa (§7.7). La tarjeta recibe un único
+  /** Efecto de entrada aplicado a la pantalla completa (§7.7). La tarjeta recibe un único
    *  mapa de bits, por lo que el efecto es a nivel de programa, no de zona. */
   effect: TextEffectType;
+  /** Efecto de salida aplicado al programa (§7.5 byte 23 / SDK out). Por defecto 'immediate'. */
+  exitEffect?: TextEffectType;
   zones: MatrixZone[];
 }
 

@@ -1,7 +1,10 @@
 import express from 'express';
 import net from 'net';
 import dgram from 'dgram';
+import os from 'os';
 import path from 'path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -291,6 +294,152 @@ function sleep(ms: number): Promise<void> {
  * datagramas entrantes para que `transact` espere la respuesta que coincide
  * con el comando y el message-id enviados (los mensajes ajenos se descartan).
  */
+const execFileAsync = promisify(execFile);
+
+interface LocalInterfaceInfo {
+  name: string;
+  address: string;
+  netmask: string;
+  broadcast: string;
+}
+
+interface MacWifiStatus {
+  interfaceName: string;
+  connected: boolean;
+  ssid: string | null;
+  ssidRedacted: boolean;
+  router: string | null;
+  security: string | null;
+  knownHuiduSsids: string[];
+}
+
+/**
+ * Calcula las direcciones de broadcast dirigido por subred (p. ej. 192.168.4.255)
+ * además de 255.255.255.255. En macOS, 255.255.255.255 suele fallar con EHOSTUNREACH
+ * mientras que el broadcast de subred sí alcanza las interfaces Wi-Fi/LAN activas.
+ */
+function getLocalBroadcastTargets(): {
+  broadcasts: string[];
+  localIps: string[];
+  interfaces: LocalInterfaceInfo[];
+} {
+  const broadcasts = new Set<string>();
+  const localIps: string[] = [];
+  const interfaces: LocalInterfaceInfo[] = [];
+  const ifaces = os.networkInterfaces();
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (entry.family !== 'IPv4' || entry.internal) continue;
+      localIps.push(entry.address);
+      const ipParts = entry.address.split('.').map(Number);
+      const maskParts = entry.netmask.split('.').map(Number);
+      let bcast = '255.255.255.255';
+      if (ipParts.length === 4 && maskParts.length === 4) {
+        bcast = ipParts.map((oct, i) => (oct | (~maskParts[i] & 0xff)) & 0xff).join('.');
+        broadcasts.add(bcast);
+      }
+      interfaces.push({
+        name,
+        address: entry.address,
+        netmask: entry.netmask,
+        broadcast: bcast,
+      });
+    }
+  }
+  broadcasts.add('255.255.255.255');
+  return { broadcasts: Array.from(broadcasts), localIps, interfaces };
+}
+
+/**
+ * En macOS 15+, la privacidad de "Red local" rechaza de inmediato con EHOSTUNREACH/EPERM
+ * cualquier paquete hacia una IP de la subred activa cuando el proceso padre no tiene permiso.
+ */
+async function isLocalNetworkBlockedOnMac(interfaces: LocalInterfaceInfo[]): Promise<boolean> {
+  if (process.platform !== 'darwin' || interfaces.length === 0) return false;
+  const preferred = interfaces.find((i) => !i.address.startsWith('169.254.')) ?? interfaces[0];
+  const parts = preferred.address.split('.').map(Number);
+  if (parts.length !== 4) return false;
+  const peerIp = `${parts[0]}.${parts[1]}.${parts[2]}.${parts[3] === 1 ? 2 : 1}`;
+  return new Promise((resolve) => {
+    const sock = dgram.createSocket('udp4');
+    const finish = (blocked: boolean) => {
+      try {
+        sock.close();
+      } catch {
+        // ignorar
+      }
+      resolve(blocked);
+    };
+    sock.once('error', (err: NodeJS.ErrnoException) => {
+      finish(err.code === 'EHOSTUNREACH' || err.code === 'EPERM');
+    });
+    sock.bind(0, () => {
+      sock.send(Buffer.from([0]), 9, peerIp, (err: NodeJS.ErrnoException | null) => {
+        finish(!!err && (err.code === 'EHOSTUNREACH' || err.code === 'EPERM'));
+      });
+    });
+  });
+}
+
+function formatUdpNetworkError(err: unknown, fallback = 'Error UDP.'): string {
+  const errno = err as NodeJS.ErrnoException | undefined;
+  if (process.platform === 'darwin' && (errno?.code === 'EHOSTUNREACH' || errno?.code === 'EPERM')) {
+    return `macOS bloqueó el acceso a la Red Local (${errno.code}). Si ejecutaste la app desde Antigravity, ábrela con "Iniciar en Mac.command" o desde Terminal.app para que macOS permita la Red Local.`;
+  }
+  return err instanceof Error ? err.message : fallback;
+}
+
+async function getMacWifiStatus(): Promise<MacWifiStatus | null> {
+  if (process.platform !== 'darwin') return null;
+  try {
+    let wifiDev = 'en0';
+    try {
+      const { stdout: ports } = await execFileAsync('networksetup', ['-listallhardwareports'], { timeout: 1500 });
+      const match = ports.match(/Hardware Port: Wi-Fi\nDevice: (\S+)/);
+      if (match?.[1]) wifiDev = match[1];
+    } catch {
+      // usar en0 por defecto
+    }
+
+    const { stdout: summary } = await execFileAsync('ipconfig', ['getsummary', wifiDev], { timeout: 1500 });
+    const connected = /LinkStatusActive\s*:\s*TRUE/i.test(summary);
+    const router = summary.match(/Router\s*:\s*([0-9.]+)/)?.[1] ?? null;
+    const security = summary.match(/Security\s*:\s*(\S+)/)?.[1] ?? null;
+    const rawSsid = summary.match(/^\s*SSID\s*:\s*(.+)$/m)?.[1]?.trim() ?? null;
+    const ssidRedacted = rawSsid === '<redacted>';
+    const ssid = rawSsid && !ssidRedacted ? rawSsid : null;
+
+    let knownHuiduSsids: string[] = [];
+    try {
+      const { stdout: pref } = await execFileAsync(
+        'networksetup',
+        ['-listpreferredwirelessnetworks', wifiDev],
+        { timeout: 1500 }
+      );
+      knownHuiduSsids = pref
+        .split('\n')
+        .slice(1)
+        .map((s) => s.trim())
+        .filter((s) => /^(WF|HD|HUIDU)/i.test(s));
+    } catch {
+      // ignorar si no se pueden leer redes preferidas
+    }
+
+    return {
+      interfaceName: wifiDev,
+      connected,
+      ssid,
+      ssidRedacted,
+      router,
+      security,
+      knownHuiduSsids,
+    };
+  } catch {
+    return null;
+  }
+}
+
 class Hd2020Session {
   private socket: dgram.Socket;
   private inbox: HdDatagram[] = [];
@@ -302,6 +451,10 @@ class Hd2020Session {
 
   private constructor(socket: dgram.Socket) {
     this.socket = socket;
+    socket.on('error', () => {
+      // Evita que errores asíncronos de socket (p. ej. EHOSTUNREACH) derriben el servidor;
+      // los callbacks de send()/bind() propagan el error al caller correspondiente.
+    });
     socket.on('message', (msg, rinfo) => {
       this.inbox.push({ msg: Buffer.from(msg), address: rinfo.address, port: rinfo.port });
       const w = this.wake;
@@ -346,17 +499,20 @@ class Hd2020Session {
     });
   }
 
-  /** Envía a la dirección de difusión (descubrimiento Wi-Fi). */
-  broadcast(port: number, data: Uint8Array): Promise<void> {
-    return new Promise((resolve, reject) => {
-      try {
-        this.socket.setBroadcast(true);
-      } catch {
-        // ya activado o no soportado
-      }
-      const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-      this.socket.send(buf, 0, buf.length, port, '255.255.255.255', (err) => (err ? reject(err) : resolve()));
-    });
+  /** Envía a las direcciones de difusión de todas las subredes locales + 255.255.255.255. */
+  async broadcast(port: number, data: Uint8Array): Promise<void> {
+    try {
+      this.socket.setBroadcast(true);
+    } catch {
+      // ya activado o no soportado
+    }
+    const { broadcasts } = getLocalBroadcastTargets();
+    const results = await Promise.allSettled(broadcasts.map((target) => this.send(target, port, data)));
+    const anySent = results.some((r) => r.status === 'fulfilled');
+    if (!anySent) {
+      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      throw firstRejected?.reason ?? new Error('No se pudo enviar difusión UDP en ninguna interfaz local.');
+    }
   }
 
   recv(timeoutMs: number): Promise<HdDatagram | null> {
@@ -560,9 +716,12 @@ interface Hd2020Discovered {
   ip: string;
   port: number;
   guid: string;
+  deviceId: string;
+  name: string;
   model: string;
   width?: number;
   height?: number;
+  colorMode?: number;
   rawHex: string;
 }
 
@@ -578,13 +737,24 @@ async function hd2020Discover(windowMs: number, extraTarget?: string): Promise<H
       msgId,
       buildHD2020GetParametersPayload(HD2020_MASK_DISCOVERY)
     );
-    await session.broadcast(HD2020_DEFAULT_PORT, packet);
+    let anySent = false;
+    let broadcastErr: unknown = null;
+    try {
+      await session.broadcast(HD2020_DEFAULT_PORT, packet);
+      anySent = true;
+    } catch (err) {
+      broadcastErr = err;
+    }
     if (extraTarget && isValidTargetHost(extraTarget)) {
       try {
         await session.send(extraTarget, HD2020_DEFAULT_PORT, packet);
+        anySent = true;
       } catch {
-        // ignorar destino extra inválido
+        // ignorar destino extra inalcanzable
       }
+    }
+    if (!anySent && broadcastErr) {
+      throw broadcastErr;
     }
     const deadline = Date.now() + windowMs;
     while (Date.now() < deadline) {
@@ -595,13 +765,17 @@ async function hd2020Discover(windowMs: number, extraTarget?: string): Promise<H
       const guidHex = formatHD2020GuidHex(reply.guid);
       if (found.some((d) => d.guid === guidHex)) continue;
       const params = parseHD2020Params(reply.payload);
+      const model = params ? hd2020ModelName(params.model) : 'Huidu single-colour';
       found.push({
         ip: dg.address,
         port: HD2020_DEFAULT_PORT,
         guid: guidHex,
-        model: params ? hd2020ModelName(params.model) : 'Huidu single-colour',
+        deviceId: guidHex,
+        name: `${model} (${dg.address})`,
+        model,
         width: params && params.viewportWidth > 0 ? params.viewportWidth : undefined,
         height: params && params.viewportHeight > 0 ? params.viewportHeight : undefined,
+        colorMode: params?.colorMode,
         rawHex: Buffer.from(dg.msg).subarray(0, 32).toString('hex').toUpperCase(),
       });
     }
@@ -652,6 +826,22 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', protocol: 'Huidu HD2020/Gen6 (single-colour, UDP 6101) + SDK 2.0 (XML/TCP 10001)' });
+  });
+
+  app.get('/api/network-status', async (_req, res) => {
+    const { localIps, interfaces } = getLocalBroadcastTargets();
+    const [localNetworkBlocked, wifi] = await Promise.all([
+      isLocalNetworkBlockedOnMac(interfaces),
+      getMacWifiStatus(),
+    ]);
+    res.json({
+      ok: true,
+      platform: process.platform,
+      interfaces,
+      localIps,
+      localNetworkBlocked,
+      wifi,
+    });
   });
 
   // ── SDK 2.0 (XML sobre TCP 10001) ────────────────────────────────────────
@@ -788,17 +978,46 @@ async function startServer() {
     }
 
     if (protocol === 'hd2020') {
+      const { localIps, interfaces } = getLocalBroadcastTargets();
+      const localNetworkBlocked = await isLocalNetworkBlockedOnMac(interfaces);
+      if (localNetworkBlocked) {
+        res.json({
+          ok: false,
+          mode: 'tcp',
+          devices: [],
+          localIps,
+          localNetworkBlocked: true,
+          error: formatUdpNetworkError({ code: 'EHOSTUNREACH' }),
+        });
+        return;
+      }
       try {
         const devices = await hd2020Discover(2200, ip);
-        res.json({ ok: true, mode: 'tcp', devices });
+        res.json({ ok: true, mode: 'tcp', devices, localIps, localNetworkBlocked: false });
       } catch (err) {
         res.json({
           ok: false,
           mode: 'tcp',
           devices: [],
-          error: err instanceof Error ? err.message : 'Error en el descubrimiento UDP 6101.',
+          localIps,
+          localNetworkBlocked: false,
+          error: formatUdpNetworkError(err, 'Error en el descubrimiento UDP 6101.'),
         });
       }
+      return;
+    }
+
+    const { localIps: sdkLocalIps, interfaces: sdkInterfaces } = getLocalBroadcastTargets();
+    const sdkBlocked = await isLocalNetworkBlockedOnMac(sdkInterfaces);
+    if (sdkBlocked) {
+      res.json({
+        ok: false,
+        mode: 'tcp',
+        localIps: sdkLocalIps,
+        localNetworkBlocked: true,
+        devices: [],
+        error: formatUdpNetworkError({ code: 'EHOSTUNREACH' }),
+      });
       return;
     }
 
@@ -835,16 +1054,24 @@ async function startServer() {
       });
 
       socket.bind(() => {
-        socket.setBroadcast(true);
+        try {
+          socket.setBroadcast(true);
+        } catch {
+          // ignorar si broadcast no está disponible
+        }
         const probe = encodeTransportVersionAsk();
-        socket.send(probe, 0, probe.length, 10001, '255.255.255.255');
-        socket.send(probe, 0, probe.length, 9527, '255.255.255.255');
+        const { broadcasts } = getLocalBroadcastTargets();
+        for (const target of broadcasts) {
+          socket.send(probe, 0, probe.length, 10001, target, () => {});
+          socket.send(probe, 0, probe.length, 9527, target, () => {});
+        }
       });
     });
 
     res.json({
       ok: true,
       mode: 'tcp',
+      localIps: getLocalBroadcastTargets().localIps,
       devices: discovered.map((d, idx) => ({
         ip: d.ip,
         port: 10001,
@@ -895,14 +1122,33 @@ async function startServer() {
 
     try {
       const info = await hd2020GetParams(session, ip, port, timeoutMs);
+      let error = info.error;
+      if (!info.ok) {
+        const { interfaces } = getLocalBroadcastTargets();
+        if (await isLocalNetworkBlockedOnMac(interfaces)) {
+          error = formatUdpNetworkError({ code: 'EHOSTUNREACH' });
+        }
+      }
       res.json({
         mode: 'tcp',
         detected: info.ok ? 'hd2020' : 'unknown',
         ip,
         port,
         ...info,
+        error,
         txFrames: session.txFrames,
         rxFrames: session.rxFrames,
+      });
+    } catch (err) {
+      res.json({
+        ok: false,
+        mode: 'tcp',
+        detected: 'unknown',
+        ip,
+        port,
+        txFrames: session.txFrames,
+        rxFrames: session.rxFrames,
+        error: formatUdpNetworkError(err),
       });
     } finally {
       session.close();
@@ -991,6 +1237,15 @@ async function startServer() {
         rxFrames: session.rxFrames,
         error: reply ? (reply.status === 0 ? undefined : hd2020StatusName(reply.status)) : 'Sin respuesta del controlador.',
       });
+    } catch (err) {
+      res.json({
+        ok: false,
+        mode: 'tcp',
+        latencyMs: 0,
+        txFrames: session.txFrames,
+        rxFrames: session.rxFrames,
+        error: formatUdpNetworkError(err),
+      });
     } finally {
       session.close();
     }
@@ -1066,6 +1321,15 @@ async function startServer() {
         ...result,
         txFrames: session.txFrames,
         rxFrames: session.rxFrames,
+      });
+    } catch (err) {
+      res.json({
+        ok: false,
+        mode: 'tcp',
+        bytes: file.length,
+        txFrames: session.txFrames,
+        rxFrames: session.rxFrames,
+        error: formatUdpNetworkError(err),
       });
     } finally {
       session.close();
@@ -1149,6 +1413,14 @@ async function startServer() {
         chunks: frames.filter((f) => f.cmd === 0x19).length,
         txFrames: session.txFrames,
         rxFrames: session.rxFrames,
+      });
+    } catch (err) {
+      res.json({
+        ok: false,
+        mode: 'tcp',
+        txFrames: session.txFrames,
+        rxFrames: session.rxFrames,
+        error: formatUdpNetworkError(err),
       });
     } finally {
       session.close();

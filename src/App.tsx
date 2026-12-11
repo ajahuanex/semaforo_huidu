@@ -18,7 +18,16 @@ import {
   buildSetLuminanceXml,
   buildSetTimeInfoXml,
 } from './lib/huiduProtocol';
-import { buildHD2020ProgramForProgram, bytesToHexString, effectCodeFor, HD2020_PORT } from './lib/hd2020Render';
+import {
+  buildHD2020ProgramForProgram,
+  bytesToHexString,
+  drawSemaphoreZoneAnimated,
+  effectCodeFor,
+  HD2020_PORT,
+  renderProgramToImage,
+  semaphoreState,
+  semaphoreTransitionSec,
+} from './lib/hd2020Render';
 import {
   buildHD2020RealtimeBitmap,
   buildHD2020UploadPackets,
@@ -27,6 +36,7 @@ import {
   parseHD2020GuidHex,
 } from './lib/hd2020Protocol';
 import { huiduRequest } from './lib/huiduApi';
+import { isNativeApp } from './lib/huiduLink';
 import type {
   MatrixConfig,
   MatrixProgram,
@@ -60,9 +70,10 @@ const INITIAL_PROGRAMS: MatrixProgram[] = [
     id: 'prog-1',
     name: 'Bienvenida Wi-Fi',
     durationSec: 15,
-    borderEnabled: true,
+    borderEnabled: false,
     borderColor: '#38BDF8',
     effect: 'scroll_left',
+    exitEffect: 'immediate',
     zones: [
       {
         id: 'z-text-1',
@@ -116,8 +127,33 @@ export default function App() {
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(INITIAL_PROGRAMS[0].zones[0].id);
   const [logs, setLogs] = useState<PacketLogEntry[]>([]);
   const [discoveredDevices, setDiscoveredDevices] = useState<
-    Array<{ ip: string; port: number; model: string; deviceId: string; name: string }>
+    Array<{
+      ip: string;
+      port: number;
+      model: string;
+      deviceId: string;
+      name: string;
+      guid?: string;
+      width?: number;
+      height?: number;
+      colorMode?: number;
+    }>
   >([]);
+  const [networkStatus, setNetworkStatus] = useState<{
+    platform: string;
+    interfaces: Array<{ name: string; address: string; netmask: string; broadcast: string }>;
+    localIps: string[];
+    localNetworkBlocked: boolean;
+    wifi?: {
+      interfaceName: string;
+      connected: boolean;
+      ssid: string | null;
+      ssidRedacted: boolean;
+      router: string | null;
+      security: string | null;
+      knownHuiduSsids: string[];
+    } | null;
+  } | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
   const [isLive, setIsLive] = useState(false);
@@ -128,6 +164,25 @@ export default function App() {
   /** En el modo en vivo, la inicialización del área en tiempo real se envía solo
    *  en el primer tick; el resto solo refresca el bitmap (sin reiniciar la pantalla). */
   const realtimeSetupRef = useRef(true);
+
+  const refreshNetworkStatus = async () => {
+    if (isNativeApp) return;
+    try {
+      const res = await fetch('/api/network-status');
+      if (res.ok) {
+        const data = await res.json();
+        setNetworkStatus(data);
+      }
+    } catch {
+      // ignorar si el endpoint no está disponible
+    }
+  };
+
+  useEffect(() => {
+    if (config.mode === 'tcp' && !isNativeApp) {
+      void refreshNetworkStatus();
+    }
+  }, [config.mode]);
 
   const activeProgram = programs.find((p) => p.id === activeProgramId) ?? programs[0];
 
@@ -227,16 +282,43 @@ export default function App() {
     setFeedback(null);
     try {
       const data = await huiduRequest<{
-        devices?: Array<{ ip: string; port: number; model: string; deviceId: string; name: string }>;
+        ok?: boolean;
+        error?: string;
+        localIps?: string[];
+        localNetworkBlocked?: boolean;
+        devices?: Array<{
+          ip: string;
+          port: number;
+          model: string;
+          deviceId: string;
+          name: string;
+          guid?: string;
+          width?: number;
+          height?: number;
+          colorMode?: number;
+        }>;
       }>('/api/huidu/discover', { mode: config.mode, protocol: config.protocol, ip: config.ip });
+      void refreshNetworkStatus();
+      if (data.ok === false || data.localNetworkBlocked) {
+        setDiscoveredDevices([]);
+        setFeedback({
+          kind: 'error',
+          message:
+            data.error ??
+            'macOS bloqueó el acceso a la Red Local. Activa "Red local" en Ajustes del Sistema → Privacidad y seguridad.',
+        });
+        return;
+      }
       const devices = data.devices ?? [];
       setDiscoveredDevices(devices);
+      const ipsHint =
+        data.localIps && data.localIps.length > 0 ? ` (IP local del Mac: ${data.localIps.join(', ')})` : '';
       setFeedback({
-        kind: 'ok',
+        kind: devices.length > 0 ? 'ok' : 'error',
         message:
           devices.length > 0
             ? `${devices.length} tarjeta(s) Huidu detectadas.`
-            : 'Sin respuestas UDP en la subred local. Introduce la IP manualmente.',
+            : `Sin respuestas UDP en la subred local${ipsHint}. Conecta tu Mac al Wi-Fi de la tarjeta o introduce su IP manualmente.`,
       });
     } catch {
       setFeedback({ kind: 'error', message: 'Error ejecutando escaneo UDP.' });
@@ -274,15 +356,20 @@ export default function App() {
       );
 
       if (data.ok && data.detected === 'hd2020') {
+        const nextW = data.width && data.width > 0 ? data.width : config.width;
+        const nextH = data.height && data.height > 0 ? data.height : config.height;
         setConfig((prev) => ({
           ...prev,
           protocol: 'hd2020',
           port: data.port ?? prev.port,
           guid: data.guid ?? prev.guid,
-          width: data.width && data.width > 0 ? data.width : prev.width,
-          height: data.height && data.height > 0 ? data.height : prev.height,
+          width: nextW,
+          height: nextH,
           colorMode: data.colorMode ?? prev.colorMode,
         }));
+        if (nextW !== config.width || nextH !== config.height) {
+          syncSemaphoreZonesToSize(nextW, nextH);
+        }
         setFeedback({
           kind: 'ok',
           message: `Tarjeta detectada en ${data.ip}:${data.port}${data.model ? ` · ${data.model}` : ''}${
@@ -363,7 +450,7 @@ export default function App() {
       const animated = program.zones.some((z) => z.type === 'semaphore');
       const built = buildHD2020ProgramForProgram(program, config.width, config.height, {
         colorMode: config.colorMode ?? 0,
-        effect: animated ? 0 : effectCodeFor(program.effect),
+        effect: animated ? undefined : effectCodeFor(program.effect),
         nowMs,
         sessionStartMs: opts.sessionStartMs ?? nowMs,
         animate: animated,
@@ -463,14 +550,43 @@ export default function App() {
     try {
       const nowMs = Date.now();
       const colorMode = config.colorMode ?? 0;
-      const built = buildHD2020ProgramForProgram(program, config.width, config.height, {
-        colorMode,
-        effect: effectCodeFor(program.effect),
-        nowMs,
-        sessionStartMs: opts.sessionStartMs ?? nowMs,
-      });
+      const semZone = program.zones.find((z) => z.type === 'semaphore');
+      const hasLampFx =
+        semZone?.type === 'semaphore' &&
+        ((semZone.entryEffect ?? 'immediate') !== 'immediate' || (semZone.exitEffect ?? 'immediate') !== 'immediate');
+      let image: Uint8ClampedArray;
+      if (hasLampFx && semZone?.type === 'semaphore') {
+        const canvas = document.createElement('canvas');
+        canvas.width = config.width;
+        canvas.height = config.height;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) throw new Error('No se pudo crear contexto 2D.');
+        if (program.zones.length > 1) {
+          const nonSem = { ...program, zones: program.zones.filter((z) => z.id !== semZone.id) };
+          const base = renderProgramToImage(nonSem, config.width, config.height, nowMs, opts.sessionStartMs ?? nowMs);
+          ctx.putImageData(new ImageData(new Uint8ClampedArray(base), config.width, config.height), 0, 0);
+        } else {
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, config.width, config.height);
+        }
+        drawSemaphoreZoneAnimated(ctx, semZone, Math.max(0, (nowMs - (opts.sessionStartMs ?? nowMs)) / 1000));
+        if (program.borderEnabled) {
+          ctx.strokeStyle = program.borderColor || '#FFFFFF';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(0.5, 0.5, config.width - 1, config.height - 1);
+        }
+        image = ctx.getImageData(0, 0, config.width, config.height).data;
+      } else {
+        const built = buildHD2020ProgramForProgram(program, config.width, config.height, {
+          colorMode,
+          effect: effectCodeFor(program.effect),
+          nowMs,
+          sessionStartMs: opts.sessionStartMs ?? nowMs,
+        });
+        image = built.image;
+      }
       const { bitmap, planes } = buildHD2020RealtimeBitmap(
-        built.image,
+        image,
         config.width,
         config.height,
         colorMode
@@ -573,35 +689,63 @@ export default function App() {
     });
   };
 
-  // Refresca el programa activo cada segundo por el canal de ÁREA EN TIEMPO REAL
-  // (0x18/0x19/0x1A): actualiza solo el framebuffer, así el contador avanza de
-  // forma continua sin el apagado de ~1 s que provoca reescribir el programa.
+  // Refresca el programa activo cada segundo (o a ~120 ms durante la ventana
+  // < 1 s del efecto de entrada/salida en los focos) por ÁREA EN TIEMPO REAL.
   useEffect(() => {
     if (!isLive) return;
     let cancelled = false;
+    let timerId = 0;
+
+    const nextDelayMs = (): number => {
+      const sem = activeProgram.zones.find((z) => z.type === 'semaphore');
+      if (!sem || sem.type !== 'semaphore') return 1000;
+      const entry = sem.entryEffect ?? 'immediate';
+      const exit = sem.exitEffect ?? 'immediate';
+      const hasEntry = entry !== 'immediate';
+      const hasExit = exit !== 'immediate';
+      const hasWalkingPed =
+        sem.signalGreen === 'ped_walk' || sem.signalRed === 'ped_walk' || sem.signalYellow === 'ped_walk';
+      if (!hasEntry && !hasExit && !hasWalkingPed) return 1000;
+      const elapsedSec = Math.max(0, (Date.now() - sessionStartRef.current) / 1000);
+      const { phase, remaining } = semaphoreState(sem, elapsedSec);
+      const phaseDur = Math.max(1, phase === 'red' ? sem.redSeconds : phase === 'green' ? sem.greenSeconds : sem.yellowSeconds);
+      const phaseElapsed = Math.max(0, phaseDur - remaining);
+      const transIn = semaphoreTransitionSec(sem, phaseDur, entry);
+      const transOut = semaphoreTransitionSec(sem, phaseDur, exit);
+      if ((hasEntry && phaseElapsed < transIn + 0.08) || (hasExit && remaining < transOut + 0.08)) {
+        return 15;
+      }
+      if (hasWalkingPed && phase === 'green') {
+        return 250;
+      }
+      const msToNextBoundary = Math.max(40, Math.round((remaining - Math.floor(remaining)) * 1000) || 1000);
+      return Math.min(500, msToNextBoundary);
+    };
+
     const tick = async () => {
-      if (liveBusyRef.current) return;
-      liveBusyRef.current = true;
-      const needSetup = realtimeSetupRef.current;
-      try {
-        await handleSendRealtimeHD2020(activeProgram, {
-          sessionStartMs: sessionStartRef.current,
-          silent: true,
-          setup: needSetup,
-        });
-        // Si el primer tick (con setup) tuvo éxito, deja de reinicializar el área.
-        if (needSetup) realtimeSetupRef.current = false;
-      } finally {
-        liveBusyRef.current = false;
+      if (cancelled) return;
+      if (!liveBusyRef.current) {
+        liveBusyRef.current = true;
+        const needSetup = realtimeSetupRef.current;
+        try {
+          await handleSendRealtimeHD2020(activeProgram, {
+            sessionStartMs: sessionStartRef.current,
+            silent: true,
+            setup: needSetup,
+          });
+          if (needSetup) realtimeSetupRef.current = false;
+        } finally {
+          liveBusyRef.current = false;
+        }
+      }
+      if (!cancelled) {
+        timerId = window.setTimeout(() => void tick(), nextDelayMs());
       }
     };
     void tick();
-    const id = window.setInterval(() => {
-      if (!cancelled) void tick();
-    }, 1000);
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      window.clearTimeout(timerId);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLive, activeProgram, config.ip, config.port, config.mode, config.width, config.height, config.colorMode]);
@@ -664,6 +808,7 @@ export default function App() {
       borderEnabled: false,
       borderColor: '#22C55E',
       effect: 'scroll_left',
+      exitEffect: 'immediate',
       zones: [
         {
           id: `z-${Date.now()}`,
@@ -766,6 +911,14 @@ export default function App() {
         signalRed: 'stop',
         signalYellow: 'warning',
         signalGreen: 'arrow_right',
+        lampShape: 'circle',
+        orientation: 'auto',
+        offCenterDot: false,
+        lampFaces: false,
+        entryEffect: 'immediate',
+        exitEffect: 'immediate',
+        effectDurationMs: 500,
+        effectSpeed: 2,
       };
     } else {
       newZone = {
@@ -805,6 +958,35 @@ export default function App() {
     if (selectedZoneId === zoneId) {
       setSelectedZoneId(remaining[0]?.id ?? null);
     }
+  };
+
+  const syncSemaphoreZonesToSize = (nextW: number, nextH: number) => {
+    setPrograms((prev) =>
+      prev.map((p) => ({
+        ...p,
+        zones: p.zones.map((z) => {
+          if (z.type !== 'semaphore') return z;
+          const swappedOrientation = (z.width > z.height) !== (nextW > nextH);
+          const nextCountdownSize =
+            swappedOrientation || z.countdownSize === undefined || z.countdownSize >= z.height
+              ? nextH
+              : Math.max(8, Math.min(nextH, z.countdownSize));
+          return {
+            ...z,
+            x: 0,
+            y: 0,
+            width: nextW,
+            height: nextH,
+            countdownSize: nextCountdownSize,
+          };
+        }),
+      }))
+    );
+  };
+
+  const handleChangeScreenSize = (nextW: number, nextH: number) => {
+    setConfig((prev) => ({ ...prev, width: nextW, height: nextH }));
+    syncSemaphoreZonesToSize(nextW, nextH);
   };
 
   const handleUpdateZone = (zoneId: string, patch: Partial<MatrixZone>) => {
@@ -904,7 +1086,14 @@ export default function App() {
           <div className="flex flex-col lg:flex-row gap-6 items-start">
             <ControlSidebar
               config={config}
-              onChangeConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
+              onChangeConfig={(patch) => {
+                const nextW = patch.width ?? config.width;
+                const nextH = patch.height ?? config.height;
+                setConfig((prev) => ({ ...prev, ...patch }));
+                if (patch.width !== undefined || patch.height !== undefined) {
+                  syncSemaphoreZonesToSize(nextW, nextH);
+                }
+              }}
               onDiscover={handleDiscover}
               onDetect={handleDetect}
               onSyncInfo={handleSyncInfo}
@@ -913,6 +1102,8 @@ export default function App() {
               onSyncTime={handleSyncTime}
               isBusy={isBusy}
               discoveredDevices={discoveredDevices}
+              networkStatus={networkStatus}
+              onRefreshNetwork={refreshNetworkStatus}
             />
 
             <div className="flex-1 min-w-0 w-full space-y-5">
@@ -945,6 +1136,7 @@ export default function App() {
                 onDeleteZone={handleDeleteZone}
                 onUpdateZone={handleUpdateZone}
                 onSendProgram={handleSendProgram}
+                onChangeScreenSize={handleChangeScreenSize}
                 isSending={isBusy}
                 isLive={isLive}
                 onToggleLive={handleToggleLive}
@@ -966,6 +1158,8 @@ export default function App() {
             screenWidth={config.width}
             screenHeight={config.height}
             program={activeProgram}
+            onChangeScreenSize={handleChangeScreenSize}
+            onUpdateProgram={handleUpdateActiveProgram}
             onAddZone={handleAddZone}
             onUpdateZone={handleUpdateZone}
             onDeleteZone={handleDeleteZone}

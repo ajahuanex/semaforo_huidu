@@ -98,6 +98,11 @@ const EFFECT_CODE_MAP: Record<TextEffectType, number> = {
   scroll_left: 2,
   scroll_right: 3,
   scroll_up: 4,
+  scroll_down: 5,
+  open_middle: 11,
+  close_middle: 12,
+  open_vertical: 9,
+  bounce_top: 10,
   blink: 19,
   laser: 22,
 };

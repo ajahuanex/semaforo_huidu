@@ -720,7 +720,8 @@ const HD2020_FILE_HEADER = 140;
 
 export interface HD2020ProgramFileOptions {
   colorMode?: number; // 0 monocromo, 1 dual (rojo+verde), 2 RGB
-  effect?: number; // 0 estático, 202 marquesina izquierda…
+  effect?: number; // 0 estático, 1 mover izq, 2 mover der…
+  clearEffect?: number; // efecto de salida (§7.5 byte 23); 201 = limpiar inmediatamente
   speed?: number; // por defecto 10
   holdSec?: number; // por defecto 3; con varias páginas = segundos por página
   playCount?: number; // repeticiones del ítem; por defecto 1
@@ -833,7 +834,7 @@ export function buildHD2020ProgramFilePages(
   out[it + 19] = 0;
   writeU16BE(out, it + 20, contentWidth);
   out[it + 22] = (opts.effect ?? 0) & 0xff;
-  out[it + 23] = 201;
+  out[it + 23] = (opts.clearEffect ?? 201) & 0xff;
   writeU16BE(out, it + 24, opts.speed ?? 10);
   out[it + 26] = opts.holdSec ?? 3;
   // Tabla de K entradas de 2 bytes (§7.5: K × u16 0).
@@ -845,6 +846,265 @@ export function buildHD2020ProgramFilePages(
   }
 
   return { file: out, colorMode, planes, pageCount, pageBitmapBytes, bitmapBytes, contentWidth };
+}
+
+export interface HD2020AreaItemSpec {
+  pages: Uint8ClampedArray[];
+  effect?: number;
+  clearEffect?: number;
+  speed?: number;
+  holdSec?: number;
+  playCount?: number;
+}
+
+export interface HD2020AreaSpec {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  items: HD2020AreaItemSpec[];
+}
+
+export interface HD2020MultiAreaOptions {
+  colorMode?: number;
+  uuid?: Uint8Array;
+}
+
+export interface HD2020ProgramSpec {
+  areas: HD2020AreaSpec[];
+  /** Si > 0, activa playByDuration=1 con esa duración exacta en segundos. */
+  durationSec?: number;
+  uuid?: Uint8Array;
+}
+
+/**
+ * Construye un archivo de pantalla "HC" con uno o varios programas "HP",
+ * cada uno con una o más áreas "HA" independientes (§7.2–7.5).
+ */
+export function buildHD2020ProgramFilePrograms(
+  programs: HD2020ProgramSpec[],
+  screenWidth: number,
+  screenHeight: number,
+  opts: HD2020MultiAreaOptions = {}
+): HD2020ProgramFile {
+  if (programs.length < 1 || programs.length > 65535) {
+    throw new Error('El archivo de pantalla necesita al menos un programa.');
+  }
+  if (screenWidth <= 0 || screenHeight <= 0) {
+    throw new Error(`Tamaño de matriz inválido: ${screenWidth}x${screenHeight}.`);
+  }
+
+  const colorMode = opts.colorMode === 2 ? 2 : opts.colorMode === 1 ? 1 : 0;
+  const planes = colorMode === 2 ? 3 : colorMode === 1 ? 2 : 1;
+
+  interface EncodedItem {
+    itemHeaderLen: number;
+    pageCount: number;
+    pageW: number;
+    xShift: number;
+    pageBitmapBytes: number;
+    bitmapBytes: number;
+    contentWidth: number;
+    area: HD2020AreaSpec;
+    spec: HD2020AreaItemSpec;
+  }
+
+  interface AreaLayout {
+    area: HD2020AreaSpec;
+    haOffset: number;
+    haHeaderSize: number;
+    items: EncodedItem[];
+  }
+
+  interface ProgramLayout {
+    prog: HD2020ProgramSpec;
+    hpOffset: number;
+    hpSize: number;
+    areas: AreaLayout[];
+  }
+
+  const hcHeaderSize = 27 + 4 * programs.length;
+  let cursor = hcHeaderSize;
+  const programLayouts: ProgramLayout[] = [];
+
+  for (const prog of programs) {
+    if (prog.areas.length < 1 || prog.areas.length > 255) {
+      throw new Error('Cada programa necesita entre 1 y 255 áreas.');
+    }
+    const hpOffset = cursor;
+    const hpSize = 60 + 8 * prog.areas.length;
+    cursor += hpSize;
+    const areaLayouts: AreaLayout[] = [];
+
+    for (const area of prog.areas) {
+      if (area.items.length < 1) throw new Error('Cada área debe tener al menos un ítem.');
+      const haOffset = cursor;
+      const xShift = area.x % 32;
+      const pageW = roundUp(xShift + area.width, 32);
+      const pageBitmapBytes = (pageW / 8) * area.height * planes;
+      const haHeaderSize = 37 + 4 * area.items.length;
+      cursor += haHeaderSize;
+      const items: EncodedItem[] = [];
+
+      for (const spec of area.items) {
+        if (spec.pages.length < 1) throw new Error('Cada ítem necesita al menos una página.');
+        for (const img of spec.pages) {
+          if (img.length < screenWidth * screenHeight * 4) {
+            throw new Error(`Imagen inválida: esperaba ${screenWidth}x${screenHeight} píxeles RGBA.`);
+          }
+        }
+        const pageCount = spec.pages.length;
+        const itemHeaderLen = 27 + 2 * pageCount;
+        const bitmapBytes = pageBitmapBytes * pageCount;
+        const lastImg = spec.pages[pageCount - 1];
+        const contentWidth = lastLitColumnInRect(lastImg, screenWidth, area.x, area.y, area.width, area.height);
+        items.push({
+          itemHeaderLen,
+          pageCount,
+          pageW,
+          xShift,
+          pageBitmapBytes,
+          bitmapBytes,
+          contentWidth,
+          area,
+          spec,
+        });
+        cursor += itemHeaderLen + bitmapBytes;
+      }
+
+      areaLayouts.push({ area, haOffset, haHeaderSize, items });
+    }
+
+    programLayouts.push({ prog, hpOffset, hpSize, areas: areaLayouts });
+  }
+
+  const out = new Uint8Array(cursor);
+
+  // ── HC (archivo de pantalla) ──
+  out[0] = 0x48; // 'H'
+  out[1] = 0x43; // 'C'
+  out[2] = 27;
+  writeU16BE(out, 3, programs.length);
+  writeU32BE(out, 5, 0xffffffff);
+  writeU16BE(out, 9, 3);
+  for (let p = 0; p < programLayouts.length; p++) {
+    writeU32BE(out, 27 + 4 * p, programLayouts[p].hpOffset);
+  }
+
+  let totalPages = 0;
+  let totalBitmapBytes = 0;
+  let firstPageBitmapBytes = 0;
+  let lastContentWidth = screenWidth;
+
+  for (const pLayout of programLayouts) {
+    const hp = pLayout.hpOffset;
+    const { prog } = pLayout;
+    const dur = prog.durationSec && prog.durationSec > 0 ? Math.round(prog.durationSec) : 0;
+
+    // ── HP (programa) ──
+    out[hp] = 0x48; // 'H'
+    out[hp + 1] = 0x50; // 'P'
+    writeU16BE(out, hp + 2, 59);
+    out[hp + 4] = pLayout.areas.length;
+    out[hp + 5] = 0;
+    writeU24BE(out, hp + 9, 86399);
+    out[hp + 12] = dur > 0 ? 1 : 0;
+    writeU24BE(out, hp + 13, dur > 0 ? dur : 600);
+    out[hp + 16] = 0x7f;
+    const uuid = prog.uuid ?? (programs.length === 1 ? opts.uuid : undefined) ?? randomUuid();
+    out.set(uuid.subarray(0, 16), hp + 34);
+    out[hp + 50] = 0xff;
+    out[hp + 59] = 0; // sin borde
+
+    for (let a = 0; a < pLayout.areas.length; a++) {
+      writeU32BE(out, hp + 60 + 4 * a, pLayout.areas[a].haOffset - hp);
+      writeU32BE(out, hp + 60 + 4 * pLayout.areas.length + 4 * a, 0xffffffff);
+    }
+
+    // ── HAs + ítems ──
+    for (const layout of pLayout.areas) {
+      const ha = layout.haOffset;
+      const { area } = layout;
+      out[ha] = 0x48; // 'H'
+      out[ha + 1] = 0x41; // 'A'
+      writeU16BE(out, ha + 2, 37);
+      writeU16BE(out, ha + 4, area.x);
+      writeU16BE(out, ha + 6, area.y);
+      writeU16BE(out, ha + 8, area.width);
+      writeU16BE(out, ha + 10, area.height);
+      writeU16BE(out, ha + 12, layout.items.length);
+
+      let itemRel = layout.haHeaderSize;
+      for (let idx = 0; idx < layout.items.length; idx++) {
+        const item = layout.items[idx];
+        writeU32BE(out, ha + 37 + 4 * idx, itemRel);
+        const it = ha + itemRel;
+
+        writeU16BE(out, it, 22);
+        out[it + 2] = 0x30;
+        writeU16BE(out, it + 3, item.pageCount);
+        writeU16BE(out, it + 5, item.spec.playCount ?? 1);
+        out[it + 7] = 0;
+        out[it + 8] = 1;
+        writeU16BE(out, it + 9, 0xffff);
+        writeU32BE(out, it + 11, item.bitmapBytes);
+        writeU32BE(out, it + 15, item.itemHeaderLen);
+        out[it + 19] = 0;
+        writeU16BE(out, it + 20, item.contentWidth);
+        out[it + 22] = (item.spec.effect ?? 0) & 0xff;
+        out[it + 23] = (item.spec.clearEffect ?? 201) & 0xff;
+        writeU16BE(out, it + 24, item.spec.speed ?? 10);
+        out[it + 26] = Math.min(255, Math.max(1, item.spec.holdSec ?? 3));
+        for (let p = 0; p < item.pageCount; p++) writeU16BE(out, it + 27 + 2 * p, 0);
+
+        const bitmapBase = it + item.itemHeaderLen;
+        for (let p = 0; p < item.pageCount; p++) {
+          encodeAreaPageBitmap(
+            out,
+            bitmapBase + p * item.pageBitmapBytes,
+            item.spec.pages[p],
+            screenWidth,
+            area.x,
+            area.y,
+            area.width,
+            area.height,
+            item.pageW,
+            item.xShift,
+            planes
+          );
+        }
+
+        if (totalPages === 0) firstPageBitmapBytes = item.pageBitmapBytes;
+        totalPages += item.pageCount;
+        totalBitmapBytes += item.bitmapBytes;
+        lastContentWidth = item.contentWidth;
+        itemRel += item.itemHeaderLen + item.bitmapBytes;
+      }
+    }
+  }
+
+  return {
+    file: out,
+    colorMode,
+    planes,
+    pageCount: totalPages,
+    pageBitmapBytes: firstPageBitmapBytes,
+    bitmapBytes: totalBitmapBytes,
+    contentWidth: lastContentWidth,
+  };
+}
+
+/**
+ * Construye un archivo de programa "HC/HP" con una o más áreas "HA"
+ * independientes (§7.3–7.5).
+ */
+export function buildHD2020ProgramFileAreas(
+  areas: HD2020AreaSpec[],
+  screenWidth: number,
+  screenHeight: number,
+  opts: HD2020MultiAreaOptions = {}
+): HD2020ProgramFile {
+  return buildHD2020ProgramFilePrograms([{ areas }], screenWidth, screenHeight, opts);
 }
 
 /** Variante de una sola página de `buildHD2020ProgramFilePages`. */
@@ -885,11 +1145,59 @@ export function buildHD2020RealtimeBitmap(
  *  colores puros no se descarten (el rojo #FF0000 tiene luminancia ~76 y
  *  quedaría por debajo del umbral si se ponderara). */
 const LIT_BRIGHTNESS = 100;
-/** Umbral por canal para decidir si un píxel usa el plano R/G/B en modo color. */
-const CHANNEL_THRESHOLD = 100;
+/** Umbral por canal (~53% del máximo normalizado) para decidir si un píxel usa
+ *  el plano R/G/B. Mantiene el verde libre de componente azul (celeste) y el
+ *  ámbar libre de puntos rojos sueltos. */
+const CHANNEL_THRESHOLD = 135;
 
 function pixelBrightness(image: Uint8ClampedArray, p: number): number {
   return Math.max(image[p], image[p + 1], image[p + 2]);
+}
+
+function encodeAreaPageBitmap(
+  out: Uint8Array,
+  base: number,
+  image: Uint8ClampedArray,
+  screenWidth: number,
+  areaX: number,
+  areaY: number,
+  areaWidth: number,
+  areaHeight: number,
+  pageW: number,
+  xShift: number,
+  planes: number
+): void {
+  const rowBytes = pageW / 8;
+  for (let ly = 0; ly < areaHeight; ly++) {
+    const row = ly * rowBytes * planes;
+    const sy = areaY + ly;
+    for (let lx = 0; lx < areaWidth; lx++) {
+      const sx = areaX + lx;
+      const p = (sy * screenWidth + sx) * 4;
+      const maxChan = pixelBrightness(image, p);
+      if (maxChan <= LIT_BRIGHTNESS) continue;
+      const scale = 255 / maxChan;
+      const nr = image[p] * scale;
+      const ng = image[p + 1] * scale;
+      const nb = image[p + 2] * scale;
+      const dx = xShift + lx;
+      const bit = 0x80 >> (dx % 8);
+      const col = (dx / 8) | 0;
+      if (planes === 1) {
+        out[base + row + col] |= bit;
+      } else if (planes === 2) {
+        const useRed = nr >= CHANNEL_THRESHOLD;
+        const useGreen = ng >= CHANNEL_THRESHOLD;
+        const both = !useRed && !useGreen;
+        if (useRed || both) out[base + row + col] |= bit;
+        if (useGreen || both) out[base + row + rowBytes + col] |= bit;
+      } else {
+        if (nr >= CHANNEL_THRESHOLD) out[base + row + col] |= bit;
+        if (ng >= CHANNEL_THRESHOLD) out[base + row + rowBytes + col] |= bit;
+        if (nb >= CHANNEL_THRESHOLD) out[base + row + 2 * rowBytes + col] |= bit;
+      }
+    }
+  }
 }
 
 function encodePageBitmap(
@@ -901,40 +1209,30 @@ function encodePageBitmap(
   pageW: number,
   planes: number
 ): void {
-  const rowBytes = pageW / 8;
-  for (let y = 0; y < height; y++) {
-    const row = y * rowBytes * planes;
-    for (let x = 0; x < width; x++) {
-      const p = (y * width + x) * 4;
-      if (pixelBrightness(image, p) <= LIT_BRIGHTNESS) continue;
-      const bit = 0x80 >> (x % 8);
-      const col = (x / 8) | 0;
-      if (planes === 1) {
-        out[base + row + col] |= bit;
-      } else if (planes === 2) {
-        const useRed = image[p] >= CHANNEL_THRESHOLD;
-        const useGreen = image[p + 1] >= CHANNEL_THRESHOLD;
-        // Un color sin rojo ni verde (azul/gris claro) se aproxima con ambos planos.
-        const both = !useRed && !useGreen;
-        if (useRed || both) out[base + row + col] |= bit;
-        if (useGreen || both) out[base + row + rowBytes + col] |= bit;
-      } else {
-        if (image[p] >= CHANNEL_THRESHOLD) out[base + row + col] |= bit;
-        if (image[p + 1] >= CHANNEL_THRESHOLD) out[base + row + rowBytes + col] |= bit;
-        if (image[p + 2] >= CHANNEL_THRESHOLD) out[base + row + 2 * rowBytes + col] |= bit;
-      }
+  encodeAreaPageBitmap(out, base, image, width, 0, 0, width, height, pageW, 0, planes);
+}
+
+function lastLitColumnInRect(
+  image: Uint8ClampedArray,
+  screenWidth: number,
+  areaX: number,
+  areaY: number,
+  areaWidth: number,
+  areaHeight: number
+): number {
+  for (let lx = areaWidth - 1; lx >= 0; lx--) {
+    const sx = areaX + lx;
+    for (let ly = 0; ly < areaHeight; ly++) {
+      const sy = areaY + ly;
+      const p = (sy * screenWidth + sx) * 4;
+      if (pixelBrightness(image, p) > LIT_BRIGHTNESS) return lx;
     }
   }
+  return areaWidth;
 }
 
 function lastLitColumn(image: Uint8ClampedArray, width: number, height: number): number {
-  for (let x = width - 1; x >= 0; x--) {
-    for (let y = 0; y < height; y++) {
-      const p = (y * width + x) * 4;
-      if (pixelBrightness(image, p) > LIT_BRIGHTNESS) return x;
-    }
-  }
-  return width;
+  return lastLitColumnInRect(image, width, 0, 0, width, height);
 }
 
 function roundUp(v: number, m: number): number {

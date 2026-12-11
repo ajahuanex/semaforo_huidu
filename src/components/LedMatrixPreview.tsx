@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Grid, Pause, Play, Sparkles } from 'lucide-react';
 import type { ControllerModelId, MatrixProgram } from '../types/huidu';
-import { drawSemaphoreZone, formatDuration } from '../lib/hd2020Render';
+import { drawSemaphoreZoneAnimated, formatDuration } from '../lib/hd2020Render';
 
 interface LedMatrixPreviewProps {
   width: number;
@@ -118,6 +118,10 @@ export const LedMatrixPreview: React.FC<LedMatrixPreviewProps> = ({
                 const travel = zone.height + pxSize + 4;
                 const offset = (elapsedSec * (speedPxPerSec * 0.6)) % travel;
                 drawY = zone.y + zone.height + pxSize / 2 - offset;
+              } else if (zone.effect === 'scroll_down') {
+                const travel = zone.height + pxSize + 4;
+                const offset = (elapsedSec * (speedPxPerSec * 0.6)) % travel;
+                drawY = zone.y - pxSize / 2 + offset;
               } else if (zone.effect === 'blink') {
                 visible = Math.floor(elapsedSec * (11 - zone.speed) * 0.4) % 2 === 0;
               } else if (zone.effect === 'laser') {
@@ -163,7 +167,7 @@ export const LedMatrixPreview: React.FC<LedMatrixPreviewProps> = ({
               octx.textAlign = 'center';
               octx.fillText(label, Math.round(zone.x + zone.width / 2), Math.round(zone.y + zone.height / 2));
             } else if (zone.type === 'semaphore') {
-              drawSemaphoreZone(octx, zone, elapsedSec);
+              drawSemaphoreZoneAnimated(octx, zone, elapsedSec);
             } else if (zone.type === 'pixel') {
               for (let py = 0; py < zone.height; py++) {
                 for (let px = 0; px < zone.width; px++) {
@@ -343,7 +347,7 @@ export const LedMatrixPreview: React.FC<LedMatrixPreviewProps> = ({
       <div className="bg-[#07090D] border-4 border-[#1D2432] rounded-lg p-3 sm:p-4 flex items-center justify-center overflow-x-auto">
         <canvas
           ref={canvasRef}
-          className="max-w-full h-auto rounded-sm block"
+          className="max-w-full max-h-[620px] w-auto h-auto rounded-sm block"
           style={{ imageRendering: 'pixelated' }}
         />
       </div>
