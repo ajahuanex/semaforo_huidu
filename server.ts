@@ -26,6 +26,7 @@ import {
   buildHD2020FileStartPayload,
   buildHD2020FileDataHeader,
   buildHD2020FileEndPayload,
+  buildHD2020RealtimeBitmap,
   buildHD2020RealtimeSetupFrames,
   buildHD2020RealtimeStreamFrames,
   formatHD2020GuidHex,
@@ -33,6 +34,13 @@ import {
   formatHD2020HexDump,
   type HD2020Reply,
 } from './src/lib/hd2020Protocol.ts';
+import {
+  renderTextListToRgba,
+  type TextListAlign,
+  type TextListFont,
+  type TextListItem,
+  type TextListLayout,
+} from './src/lib/textListRender.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1129,6 +1137,17 @@ async function startServer() {
           error = formatUdpNetworkError({ code: 'EHOSTUNREACH' });
         }
       }
+      if (info.ok && info.guid) {
+        syncTextListTarget({
+          ip,
+          port,
+          guid: info.guid,
+          width: info.width && info.width > 0 ? info.width : undefined,
+          height: info.height && info.height > 0 ? info.height : undefined,
+          colorMode: info.colorMode,
+          mode: 'tcp',
+        });
+      }
       res.json({
         mode: 'tcp',
         detected: info.ok ? 'hd2020' : 'unknown',
@@ -1425,6 +1444,599 @@ async function startServer() {
     } finally {
       session.close();
     }
+  });
+
+  // ── API REST: Lista de Texto en Tiempo Real ──────────────────────────────
+  // Permite a cualquier cliente (UI al escribir, curl, POS, scripts) enviar
+  // listas de texto y refrescar al instante el panel HD2020 vía área en tiempo real.
+  interface TextListApiState {
+    items: TextListItem[];
+    target: {
+      ip: string;
+      port: number;
+      guid: string;
+      width: number;
+      height: number;
+      colorMode: number;
+      mode: 'tcp' | 'emulator';
+    };
+    options: {
+      layout: TextListLayout;
+      font: TextListFont;
+      color: string;
+      align: TextListAlign;
+      scale: 'auto' | number;
+      numbered: boolean;
+      intervalMs: number;
+      autoPlay: boolean;
+      activeIndex: number;
+      tickerOffsetPx: number;
+    };
+    realtimeReadyKey: string | null;
+    version: number;
+    lastSentAt: string | null;
+    lastPushMs: number | null;
+    lastResult: {
+      ok: boolean;
+      mode: 'tcp' | 'emulator';
+      bytes?: number;
+      chunks?: number;
+      visibleLines: string[];
+      error?: string;
+    } | null;
+    recentRequests: Array<{
+      id: string;
+      method: string;
+      path: string;
+      at: string;
+      itemCount: number;
+      ok: boolean;
+      summary: string;
+    }>;
+  }
+
+  const textListState: TextListApiState = {
+    items: [],
+    target: {
+      ip: '192.168.4.1',
+      port: HD2020_DEFAULT_PORT,
+      guid: '',
+      width: 192,
+      height: 32,
+      colorMode: 2,
+      mode: 'tcp',
+    },
+    options: {
+      layout: 'stack',
+      font: 'classic',
+      color: '#00E640',
+      align: 'left',
+      scale: 'auto',
+      numbered: false,
+      intervalMs: 2500,
+      autoPlay: true,
+      activeIndex: 0,
+      tickerOffsetPx: 0,
+    },
+    realtimeReadyKey: null,
+    version: 1,
+    lastSentAt: null,
+    lastPushMs: null,
+    lastResult: null,
+    recentRequests: [],
+  };
+
+  const textListSseClients = new Set<express.Response>();
+  let pushInFlight: Promise<{
+    ok: boolean;
+    mode: 'tcp' | 'emulator';
+    bytes?: number;
+    chunks?: number;
+    visibleLines: string[];
+    error?: string;
+  }> | null = null;
+  let queuedForceSetup = false;
+  let queuedWaiters: Array<{
+    resolve: (v: {
+      ok: boolean;
+      mode: 'tcp' | 'emulator';
+      bytes?: number;
+      chunks?: number;
+      visibleLines: string[];
+      error?: string;
+    }) => void;
+  }> = [];
+  let textListTimer: NodeJS.Timeout | null = null;
+
+  function publicTextListSnapshot() {
+    return {
+      ok: true,
+      version: textListState.version,
+      items: textListState.items,
+      target: { ...textListState.target },
+      options: { ...textListState.options },
+      lastSentAt: textListState.lastSentAt,
+      lastPushMs: textListState.lastPushMs,
+      lastResult: textListState.lastResult,
+      recentRequests: textListState.recentRequests,
+    };
+  }
+
+  function broadcastTextListSse(): void {
+    if (textListSseClients.size === 0) return;
+    const payload = `data: ${JSON.stringify(publicTextListSnapshot())}\n\n`;
+    for (const client of textListSseClients) {
+      try {
+        client.write(payload);
+      } catch {
+        textListSseClients.delete(client);
+      }
+    }
+  }
+
+  function recordTextListAudit(method: string, reqPath: string, ok: boolean, summary: string): void {
+    textListState.recentRequests.unshift({
+      id: `${Date.now()}-${Math.random().toString(16).slice(2, 7)}`,
+      method,
+      path: reqPath,
+      at: new Date().toISOString(),
+      itemCount: textListState.items.length,
+      ok,
+      summary,
+    });
+    if (textListState.recentRequests.length > 15) {
+      textListState.recentRequests.length = 15;
+    }
+  }
+
+  function syncTextListTarget(patch: Partial<TextListApiState['target']>): void {
+    const prev = textListState.target;
+    const nextW = patch.width !== undefined && Number(patch.width) > 0 ? Math.round(Number(patch.width)) : prev.width;
+    const nextH = patch.height !== undefined && Number(patch.height) > 0 ? Math.round(Number(patch.height)) : prev.height;
+    const nextIp = typeof patch.ip === 'string' && isValidTargetHost(patch.ip) ? patch.ip : prev.ip;
+    const nextPort = patch.port !== undefined && isValidPort(Number(patch.port)) ? Number(patch.port) : prev.port;
+    const nextGuid = typeof patch.guid === 'string' ? patch.guid : prev.guid;
+    const nextColorMode =
+      patch.colorMode !== undefined ? Math.min(2, Math.max(0, Math.round(Number(patch.colorMode)))) : prev.colorMode;
+    const nextMode = patch.mode === 'emulator' || patch.mode === 'tcp' ? patch.mode : prev.mode;
+
+    if (nextIp !== prev.ip || nextPort !== prev.port || nextW !== prev.width || nextH !== prev.height || nextGuid !== prev.guid) {
+      textListState.realtimeReadyKey = null;
+    }
+    textListState.target = {
+      ip: nextIp,
+      port: nextPort,
+      guid: nextGuid,
+      width: nextW,
+      height: nextH,
+      colorMode: nextColorMode,
+      mode: nextMode,
+    };
+  }
+
+  function parseItemsPayload(body: Record<string, unknown>): TextListItem[] | null {
+    const rawList = Array.isArray(body.items) ? body.items : Array.isArray(body.list) ? body.list : null;
+    if (rawList) {
+      return rawList
+        .map((entry): TextListItem => {
+          if (typeof entry === 'string') return { text: entry };
+          if (entry && typeof entry === 'object') {
+            const obj = entry as Record<string, unknown>;
+            return {
+              text: String(obj.text ?? obj.label ?? obj.value ?? ''),
+              color: typeof obj.color === 'string' ? obj.color : undefined,
+            };
+          }
+          return { text: String(entry ?? '') };
+        })
+        .filter((it) => it.text.trim().length > 0);
+    }
+    if (typeof body.text === 'string') {
+      const color = typeof body.color === 'string' ? body.color : undefined;
+      return body.text
+        .split(/\r?\n/)
+        .map((line) => ({ text: line, color }))
+        .filter((it) => it.text.trim().length > 0);
+    }
+    return null;
+  }
+
+  function applyTextListPatchFromBody(body: Record<string, unknown>): void {
+    const targetSrc = body.target && typeof body.target === 'object' ? (body.target as Record<string, unknown>) : body;
+    syncTextListTarget({
+      ip: typeof targetSrc.ip === 'string' ? targetSrc.ip : undefined,
+      port: targetSrc.port !== undefined ? Number(targetSrc.port) : undefined,
+      guid: typeof targetSrc.guid === 'string' ? targetSrc.guid : undefined,
+      width: targetSrc.width !== undefined ? Number(targetSrc.width) : undefined,
+      height: targetSrc.height !== undefined ? Number(targetSrc.height) : undefined,
+      colorMode: targetSrc.colorMode !== undefined ? Number(targetSrc.colorMode) : undefined,
+      mode: targetSrc.mode === 'emulator' || targetSrc.mode === 'tcp' ? targetSrc.mode : undefined,
+    });
+
+    const optSrc = body.options && typeof body.options === 'object' ? (body.options as Record<string, unknown>) : body;
+    const o = textListState.options;
+    if (
+      optSrc.layout === 'stack' ||
+      optSrc.layout === 'carousel' ||
+      optSrc.layout === 'ticker' ||
+      optSrc.layout === 'single'
+    ) {
+      o.layout = optSrc.layout;
+    }
+    if (
+      optSrc.font === 'classic' ||
+      optSrc.font === 'bold' ||
+      optSrc.font === 'compact' ||
+      optSrc.font === 'tall'
+    ) {
+      o.font = optSrc.font;
+    }
+    if (typeof optSrc.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(optSrc.color.trim())) {
+      o.color = optSrc.color.trim();
+    }
+    if (optSrc.align === 'left' || optSrc.align === 'center' || optSrc.align === 'right') {
+      o.align = optSrc.align;
+    }
+    if (optSrc.scale === 'auto') {
+      o.scale = 'auto';
+    } else if (optSrc.scale !== undefined && Number.isFinite(Number(optSrc.scale))) {
+      o.scale = Math.max(1, Math.min(4, Math.round(Number(optSrc.scale))));
+    }
+    if (typeof optSrc.numbered === 'boolean') o.numbered = optSrc.numbered;
+    if (typeof optSrc.autoPlay === 'boolean') o.autoPlay = optSrc.autoPlay;
+    if (optSrc.intervalMs !== undefined && Number.isFinite(Number(optSrc.intervalMs))) {
+      o.intervalMs = Math.max(120, Math.min(30000, Math.round(Number(optSrc.intervalMs))));
+    }
+    if (optSrc.activeIndex !== undefined && Number.isFinite(Number(optSrc.activeIndex))) {
+      o.activeIndex = Math.max(0, Math.round(Number(optSrc.activeIndex)));
+    }
+    if (optSrc.tickerOffsetPx !== undefined && Number.isFinite(Number(optSrc.tickerOffsetPx))) {
+      o.tickerOffsetPx = Math.max(0, Math.round(Number(optSrc.tickerOffsetPx)));
+    }
+  }
+
+  async function executeSingleTextListPush(forceSetup: boolean): Promise<{
+    ok: boolean;
+    mode: 'tcp' | 'emulator';
+    bytes?: number;
+    chunks?: number;
+    visibleLines: string[];
+    error?: string;
+  }> {
+    const started = Date.now();
+    const { target, options, items } = textListState;
+    const { rgba, visibleLines } = renderTextListToRgba(items, target.width, target.height, options);
+    const { bitmap, planes } = buildHD2020RealtimeBitmap(rgba, target.width, target.height, target.colorMode);
+
+    if (target.mode === 'emulator') {
+      const resObj = { ok: true, mode: 'emulator' as const, bytes: bitmap.length, chunks: 1, visibleLines };
+      textListState.lastSentAt = new Date().toISOString();
+      textListState.lastPushMs = Date.now() - started;
+      textListState.lastResult = resObj;
+      return resObj;
+    }
+
+    let session: Hd2020Session;
+    try {
+      session = await Hd2020Session.bind();
+    } catch (err) {
+      const resObj = {
+        ok: false,
+        mode: 'tcp' as const,
+        visibleLines,
+        error: err instanceof Error ? err.message : 'Error UDP.',
+      };
+      textListState.lastResult = resObj;
+      return resObj;
+    }
+
+    try {
+      let guid = parseHD2020GuidHex(target.guid);
+      if (!guid) {
+        const probe = await hd2020GetParams(session, target.ip, target.port, 1600);
+        if (probe.ok && probe.guid) {
+          target.guid = probe.guid;
+          guid = parseHD2020GuidHex(probe.guid);
+        } else {
+          const resObj = {
+            ok: false,
+            mode: 'tcp' as const,
+            visibleLines,
+            error:
+              probe.error ??
+              `No se encontró GUID ni respuesta en ${target.ip}:${target.port}. Pulsa Detectar o envía guid/mode=emulator.`,
+          };
+          textListState.lastResult = resObj;
+          return resObj;
+        }
+      }
+      if (!guid) {
+        const resObj = { ok: false, mode: 'tcp' as const, visibleLines, error: 'GUID HD2020 inválido.' };
+        textListState.lastResult = resObj;
+        return resObj;
+      }
+
+      const readyKey = `${target.ip}:${target.port}:${target.width}x${target.height}:${target.guid}`;
+      const needSetup = forceSetup || textListState.realtimeReadyKey !== readyKey;
+      const transferId = (Date.now() & 0xffff) || 1;
+      const frames = [
+        ...(needSetup ? buildHD2020RealtimeSetupFrames(target.width, target.height, transferId) : []),
+        ...buildHD2020RealtimeStreamFrames(bitmap, target.width, target.height, planes, transferId),
+      ];
+
+      for (const frame of frames) {
+        const reply = await session.transact(target.ip, target.port, frame.cmd, guid, frame.payload, {
+          timeoutMs: 2200,
+          retries: 2,
+        });
+        if (!reply || reply.status !== 0) {
+          textListState.realtimeReadyKey = null;
+          const resObj = {
+            ok: false,
+            mode: 'tcp' as const,
+            visibleLines,
+            error: `Fallo HD2020 en ${hd2020CmdName(frame.cmd)} (${
+              reply ? hd2020StatusName(reply.status) : 'sin respuesta'
+            }).`,
+          };
+          textListState.lastResult = resObj;
+          return resObj;
+        }
+      }
+
+      textListState.realtimeReadyKey = readyKey;
+      const resObj = {
+        ok: true,
+        mode: 'tcp' as const,
+        bytes: bitmap.length,
+        chunks: frames.filter((f) => f.cmd === 0x19).length,
+        visibleLines,
+      };
+      textListState.lastSentAt = new Date().toISOString();
+      textListState.lastPushMs = Date.now() - started;
+      textListState.lastResult = resObj;
+      return resObj;
+    } catch (err) {
+      textListState.realtimeReadyKey = null;
+      const resObj = {
+        ok: false,
+        mode: 'tcp' as const,
+        visibleLines,
+        error: formatUdpNetworkError(err),
+      };
+      textListState.lastResult = resObj;
+      return resObj;
+    } finally {
+      session.close();
+    }
+  }
+
+  function enqueueTextListPush(forceSetup = false) {
+    if (pushInFlight) {
+      queuedForceSetup = queuedForceSetup || forceSetup;
+      return new Promise<Awaited<ReturnType<typeof executeSingleTextListPush>>>((resolve) => {
+        queuedWaiters.push({ resolve });
+      });
+    }
+
+    const runLoop = async (initialSetup: boolean) => {
+      let lastRes = await executeSingleTextListPush(initialSetup);
+      while (queuedWaiters.length > 0) {
+        const waiters = queuedWaiters;
+        const nextSetup = queuedForceSetup;
+        queuedWaiters = [];
+        queuedForceSetup = false;
+        lastRes = await executeSingleTextListPush(nextSetup);
+        waiters.forEach((w) => w.resolve(lastRes));
+      }
+      pushInFlight = null;
+      broadcastTextListSse();
+      return lastRes;
+    };
+
+    pushInFlight = runLoop(forceSetup);
+    return pushInFlight;
+  }
+
+  function syncTextListAnimationTimer(): void {
+    if (textListTimer) {
+      clearInterval(textListTimer);
+      textListTimer = null;
+    }
+    const { items, options } = textListState;
+    if (!options.autoPlay || items.length === 0) return;
+    if (options.layout !== 'carousel' && options.layout !== 'ticker') return;
+    if (options.layout === 'carousel' && items.length < 2) return;
+
+    const tickMs =
+      options.layout === 'ticker'
+        ? Math.max(120, Math.min(400, Math.round(options.intervalMs || 180)))
+        : Math.max(500, Math.min(30000, Math.round(options.intervalMs || 2500)));
+
+    textListTimer = setInterval(() => {
+      if (textListState.items.length === 0) return;
+      if (textListState.options.layout === 'ticker') {
+        textListState.options.tickerOffsetPx += 4;
+      } else if (textListState.options.layout === 'carousel') {
+        textListState.options.activeIndex = (textListState.options.activeIndex + 1) % textListState.items.length;
+      }
+      textListState.version += 1;
+      void enqueueTextListPush(false);
+    }, tickMs);
+  }
+
+  // CORS para que cualquier script/app externa pueda consumir /api/text-list
+  app.use('/api/text-list', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/text-list', (_req, res) => {
+    res.json(publicTextListSnapshot());
+  });
+
+  app.get('/api/text-list/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    textListSseClients.add(res);
+    res.write(`data: ${JSON.stringify(publicTextListSnapshot())}\n\n`);
+    req.on('close', () => {
+      textListSseClients.delete(res);
+    });
+  });
+
+  const handleSetTextList = async (req: express.Request, res: express.Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    applyTextListPatchFromBody(body);
+    const parsed = parseItemsPayload(body);
+    if (parsed !== null) {
+      textListState.items = parsed;
+      if (textListState.options.activeIndex >= Math.max(1, parsed.length)) {
+        textListState.options.activeIndex = 0;
+      }
+      textListState.options.tickerOffsetPx = 0;
+    } else if (!Array.isArray(body.items) && !Array.isArray(body.list) && typeof body.text !== 'string') {
+      res.status(400).json({
+        ok: false,
+        error: 'Envía { "items": ["Línea 1", "Línea 2"] } o { "text": "Línea 1\\nLínea 2" }.',
+      });
+      return;
+    }
+
+    textListState.version += 1;
+    syncTextListAnimationTimer();
+    broadcastTextListSse();
+
+    const shouldSend = body.send !== false;
+    const pushResult = shouldSend ? await enqueueTextListPush(body.setup === true) : null;
+    const ok = pushResult ? pushResult.ok : true;
+    recordTextListAudit(
+      req.method,
+      '/api/text-list',
+      ok,
+      `${textListState.items.length} ítem(s) · ${textListState.options.layout}`
+    );
+    broadcastTextListSse();
+
+    res.status(ok ? 200 : 502).json({
+      ...publicTextListSnapshot(),
+      ok,
+      push: pushResult,
+      error: pushResult?.error,
+    });
+  };
+
+  app.post('/api/text-list', handleSetTextList);
+  app.put('/api/text-list', handleSetTextList);
+
+  app.post('/api/text-list/items', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    applyTextListPatchFromBody(body);
+    const toAppend = parseItemsPayload(body);
+    if (!toAppend || toAppend.length === 0) {
+      res.status(400).json({ ok: false, error: 'Envía { "text": "..." } o { "items": [...] } no vacío.' });
+      return;
+    }
+    const maxItems =
+      body.maxItems !== undefined && Number.isFinite(Number(body.maxItems))
+        ? Math.max(1, Math.round(Number(body.maxItems)))
+        : 50;
+    textListState.items = [...textListState.items, ...toAppend].slice(-maxItems);
+    if (textListState.options.layout === 'single') {
+      textListState.options.activeIndex = Math.max(0, textListState.items.length - 1);
+    }
+    textListState.version += 1;
+    syncTextListAnimationTimer();
+    broadcastTextListSse();
+
+    const shouldSend = body.send !== false;
+    const pushResult = shouldSend ? await enqueueTextListPush(body.setup === true) : null;
+    const ok = pushResult ? pushResult.ok : true;
+    recordTextListAudit('POST', '/api/text-list/items', ok, `+${toAppend.length} (${toAppend[0].text.slice(0, 28)})`);
+    broadcastTextListSse();
+
+    res.status(ok ? 200 : 502).json({
+      ...publicTextListSnapshot(),
+      ok,
+      added: toAppend.length,
+      push: pushResult,
+      error: pushResult?.error,
+    });
+  });
+
+  app.delete('/api/text-list/items/:index', async (req, res) => {
+    const idx = Number(req.params.index);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= textListState.items.length) {
+      res.status(404).json({ ok: false, error: `Índice ${req.params.index} fuera de rango.` });
+      return;
+    }
+    const [removed] = textListState.items.splice(idx, 1);
+    if (textListState.options.activeIndex >= Math.max(1, textListState.items.length)) {
+      textListState.options.activeIndex = 0;
+    }
+    textListState.version += 1;
+    syncTextListAnimationTimer();
+    broadcastTextListSse();
+
+    const pushResult = await enqueueTextListPush(false);
+    recordTextListAudit('DELETE', `/api/text-list/items/${idx}`, pushResult.ok, `Eliminado "${removed?.text ?? ''}"`);
+    broadcastTextListSse();
+
+    res.status(pushResult.ok ? 200 : 502).json({
+      ...publicTextListSnapshot(),
+      ok: pushResult.ok,
+      removed,
+      push: pushResult,
+      error: pushResult.error,
+    });
+  });
+
+  app.delete('/api/text-list', async (_req, res) => {
+    textListState.items = [];
+    textListState.options.activeIndex = 0;
+    textListState.options.tickerOffsetPx = 0;
+    textListState.version += 1;
+    syncTextListAnimationTimer();
+    broadcastTextListSse();
+
+    const pushResult = await enqueueTextListPush(false);
+    recordTextListAudit('DELETE', '/api/text-list', pushResult.ok, 'Lista vaciada');
+    broadcastTextListSse();
+
+    res.status(pushResult.ok ? 200 : 502).json({
+      ...publicTextListSnapshot(),
+      ok: pushResult.ok,
+      push: pushResult,
+      error: pushResult.error,
+    });
+  });
+
+  app.patch('/api/text-list/config', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    applyTextListPatchFromBody(body);
+    textListState.version += 1;
+    syncTextListAnimationTimer();
+    broadcastTextListSse();
+
+    const pushResult = body.send === true ? await enqueueTextListPush(body.setup === true) : null;
+    const ok = pushResult ? pushResult.ok : true;
+    recordTextListAudit('PATCH', '/api/text-list/config', ok, `Config ${textListState.target.width}×${textListState.target.height}`);
+    broadcastTextListSse();
+
+    res.status(ok ? 200 : 502).json({
+      ...publicTextListSnapshot(),
+      ok,
+      push: pushResult,
+      error: pushResult?.error,
+    });
   });
 
   if (process.env.NODE_ENV !== 'production') {

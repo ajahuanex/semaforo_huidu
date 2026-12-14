@@ -12,6 +12,7 @@ import type {
   MatrixProgram,
   MatrixZone,
   NumberFormat,
+  SemaphoreCountdownStyle,
   SemaphoreSignal,
   SemaphoreZoneConfig,
   TextEffectType,
@@ -270,14 +271,15 @@ function drawSemaphoreStop(
   ctx.fillRect(Math.round(cx - r * 0.54), Math.round(cy - r * 0.16), Math.round(r * 1.08), Math.max(2, Math.round(r * 0.32)));
 }
 
-/** Silueta de peatón aprovechando el módulo 32×32. Cuando `walking` es true,
- *  anima la zancada de piernas y brazos según `elapsedSec`. */
+/** Silueta de peatón aprovechando el módulo 32×32: parado, caminando o corriendo.
+ *  Usa `Math.cos(elapsedSec * π * k)` (con `k` impar) para alternar zancada
+ *  tanto en animación continua como en 1 fps (`Enviar al Panel`). */
 function drawPedestrian(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
   size: number,
-  walking: boolean,
+  motion: 'stop' | 'walk' | 'run',
   color: string,
   elapsedSec = 0
 ): void {
@@ -289,66 +291,118 @@ function drawPedestrian(
 
   const s = size * 0.4;
   const H = s * 2.25;
-  // Paso de marcha (0..3) a ~2 ciclos/s: alterna zancada en cada segundo y es fluido a 60 fps.
-  const stride = walking ? Math.sin(elapsedSec * Math.PI * 2) : 0;
-  const bob = walking ? -Math.abs(stride) * s * 0.08 : 0;
+  const stride =
+    motion === 'run'
+      ? Math.cos(elapsedSec * Math.PI * 3)
+      : motion === 'walk'
+        ? Math.cos(elapsedSec * Math.PI)
+        : 0;
+  const bob =
+    motion === 'run'
+      ? -Math.abs(stride) * s * 0.14
+      : motion === 'walk'
+        ? -Math.abs(stride) * s * 0.08
+        : 0;
+  const shiftX = motion === 'run' ? s * 0.08 : 0;
+  const px = cx + shiftX;
   const top = cy - H / 2 + bob;
-  const headR = s * 0.3;
+  const headR = s * (motion === 'run' ? 0.28 : 0.3);
   const headCY = top + headR;
   const neckY = headCY + headR * 0.95;
-  const hipY = top + H * 0.6;
+  const hipY = top + H * 0.58;
   const footY = top + H;
-  const lw = Math.max(1.5, s * 0.25);
+  const lw = Math.max(1.5, s * 0.24);
 
-  // Torso (ligeramente inclinado al caminar).
-  const lean = walking ? s * 0.06 : 0;
+  // Torso (inclinación ligera al caminar, inclinación marcada al correr).
+  const lean = motion === 'run' ? s * 0.26 : motion === 'walk' ? s * 0.08 : 0;
   ctx.beginPath();
-  ctx.moveTo(cx - s * 0.2 + lean, neckY);
-  ctx.lineTo(cx + s * 0.2 + lean, neckY);
-  ctx.lineTo(cx + s * 0.16, hipY);
-  ctx.lineTo(cx - s * 0.16, hipY);
+  ctx.moveTo(px - s * 0.18 + lean, neckY);
+  ctx.lineTo(px + s * 0.2 + lean, neckY);
+  ctx.lineTo(px + s * 0.15, hipY);
+  ctx.lineTo(px - s * 0.16, hipY);
   ctx.closePath();
   ctx.fill();
 
   // Cabeza.
   ctx.beginPath();
-  ctx.arc(cx + lean, headCY, headR, 0, Math.PI * 2);
+  ctx.arc(px + lean * 1.15, headCY, headR, 0, Math.PI * 2);
   ctx.fill();
 
-  // Brazos (oscilan en oposición a las piernas).
+  // Líneas de velocidad detrás del corredor.
+  if (motion === 'run' && size >= 18) {
+    const dashW = Math.max(2, s * 0.32);
+    const dashH = Math.max(1, Math.round(s * 0.13));
+    ctx.fillRect(Math.round(px - s * 0.85), Math.round(neckY + s * 0.05), Math.round(dashW), dashH);
+    ctx.fillRect(Math.round(px - s * 0.95), Math.round(neckY + s * 0.36), Math.round(dashW * 1.1), dashH);
+  }
+
+  // Brazos.
   ctx.lineWidth = lw;
   ctx.beginPath();
-  if (walking) {
+  if (motion === 'run') {
+    // Brazos doblados bombeando con energía.
+    const armPhase = stride;
+    const frontShoulderX = px + lean + s * 0.12;
+    const backShoulderX = px + lean - s * 0.12;
+    const shY = neckY + s * 0.1;
+    // Brazo A
+    const elbowAx = frontShoulderX + armPhase * s * 0.28;
+    const elbowAy = shY + s * 0.28;
+    ctx.moveTo(frontShoulderX, shY);
+    ctx.lineTo(elbowAx, elbowAy);
+    ctx.lineTo(elbowAx + s * 0.22, elbowAy - (armPhase >= 0 ? s * 0.24 : -s * 0.12));
+    // Brazo B
+    const elbowBx = backShoulderX - armPhase * s * 0.3;
+    const elbowBy = shY + s * 0.26;
+    ctx.moveTo(backShoulderX, shY);
+    ctx.lineTo(elbowBx, elbowBy);
+    ctx.lineTo(elbowBx + s * 0.2, elbowBy - (armPhase < 0 ? s * 0.24 : -s * 0.12));
+  } else if (motion === 'walk') {
     const armSwing = stride * s * 0.44;
-    ctx.moveTo(cx - s * 0.14 + lean, neckY + s * 0.1);
-    ctx.lineTo(cx - armSwing - s * 0.08, neckY + s * 0.48);
-    ctx.moveTo(cx + s * 0.14 + lean, neckY + s * 0.1);
-    ctx.lineTo(cx + armSwing + s * 0.08, neckY + s * 0.38);
+    ctx.moveTo(px - s * 0.14 + lean, neckY + s * 0.1);
+    ctx.lineTo(px - armSwing - s * 0.08, neckY + s * 0.48);
+    ctx.moveTo(px + s * 0.14 + lean, neckY + s * 0.1);
+    ctx.lineTo(px + armSwing + s * 0.08, neckY + s * 0.38);
   } else {
-    ctx.moveTo(cx - s * 0.18, neckY + s * 0.12);
-    ctx.lineTo(cx - s * 0.34, hipY - s * 0.05);
-    ctx.moveTo(cx + s * 0.18, neckY + s * 0.12);
-    ctx.lineTo(cx + s * 0.34, hipY - s * 0.05);
+    ctx.moveTo(px - s * 0.18, neckY + s * 0.12);
+    ctx.lineTo(px - s * 0.34, hipY - s * 0.05);
+    ctx.moveTo(px + s * 0.18, neckY + s * 0.12);
+    ctx.lineTo(px + s * 0.34, hipY - s * 0.05);
   }
   ctx.stroke();
 
-  // Piernas (zancada animada al caminar).
+  // Piernas.
   ctx.beginPath();
-  if (walking) {
+  if (motion === 'run') {
+    // Zancada de carrera: rodilla delantera alta y talón trasero levantado.
+    const legAForward = stride >= 0;
+    const fwdSign = legAForward ? 1 : -1;
+    const kneeFx = px + s * 0.36;
+    const kneeFy = hipY + s * 0.32;
+    ctx.moveTo(px + fwdSign * s * 0.05, hipY);
+    ctx.lineTo(kneeFx, kneeFy);
+    ctx.lineTo(kneeFx - s * 0.08, footY - s * 0.1);
+
+    const kneeBx = px - s * 0.32;
+    const kneeBy = hipY + s * 0.38;
+    ctx.moveTo(px - fwdSign * s * 0.05, hipY);
+    ctx.lineTo(kneeBx, kneeBy);
+    ctx.lineTo(kneeBx - s * 0.22, kneeBy - s * 0.12);
+  } else if (motion === 'walk') {
     const legSwing = stride * s * 0.48;
     const leftLift = Math.max(0, -stride) * s * 0.18;
     const rightLift = Math.max(0, stride) * s * 0.18;
-    ctx.moveTo(cx - s * 0.08, hipY);
-    ctx.lineTo(cx - legSwing * 0.55 - s * 0.08, hipY + s * 0.42);
-    ctx.lineTo(cx - legSwing - s * 0.12, footY - leftLift);
-    ctx.moveTo(cx + s * 0.08, hipY);
-    ctx.lineTo(cx + legSwing * 0.55 + s * 0.08, hipY + s * 0.35);
-    ctx.lineTo(cx + legSwing + s * 0.14, footY - rightLift);
+    ctx.moveTo(px - s * 0.08, hipY);
+    ctx.lineTo(px - legSwing * 0.55 - s * 0.08, hipY + s * 0.42);
+    ctx.lineTo(px - legSwing - s * 0.12, footY - leftLift);
+    ctx.moveTo(px + s * 0.08, hipY);
+    ctx.lineTo(px + legSwing * 0.55 + s * 0.08, hipY + s * 0.35);
+    ctx.lineTo(px + legSwing + s * 0.14, footY - rightLift);
   } else {
-    ctx.moveTo(cx - s * 0.1, hipY);
-    ctx.lineTo(cx - s * 0.22, footY);
-    ctx.moveTo(cx + s * 0.1, hipY);
-    ctx.lineTo(cx + s * 0.22, footY);
+    ctx.moveTo(px - s * 0.1, hipY);
+    ctx.lineTo(px - s * 0.22, footY);
+    ctx.moveTo(px + s * 0.1, hipY);
+    ctx.lineTo(px + s * 0.22, footY);
   }
   ctx.stroke();
 
@@ -454,10 +508,13 @@ function drawSemaphoreFigure(
       drawSemaphoreTurn(ctx, cx, cy, size, 'right', color);
       break;
     case 'ped_walk':
-      drawPedestrian(ctx, cx, cy, size, true, color, elapsedSec);
+      drawPedestrian(ctx, cx, cy, size, 'walk', color, elapsedSec);
+      break;
+    case 'ped_run':
+      drawPedestrian(ctx, cx, cy, size, 'run', color, elapsedSec);
       break;
     case 'ped_stop':
-      drawPedestrian(ctx, cx, cy, size, false, color, elapsedSec);
+      drawPedestrian(ctx, cx, cy, size, 'stop', color, elapsedSec);
       break;
     case 'face_angry':
       drawSemaphoreFace(ctx, cx, cy, size, true, color);
@@ -468,6 +525,29 @@ function drawSemaphoreFigure(
   }
 }
 
+/** Resuelve la figura efectiva de la fase actual: si `pedRunLastSeconds > 0`
+ *  y falta poco para cambiar desde verde, cambia `ped_walk` → `ped_run`. */
+export function resolveSemaphoreSignal(
+  zone: Pick<
+    SemaphoreZoneConfig,
+    'signalRed' | 'signalYellow' | 'signalGreen' | 'greenSeconds' | 'pedRunLastSeconds'
+  >,
+  phase: 'red' | 'green' | 'yellow',
+  remaining: number
+): SemaphoreSignal {
+  if (phase === 'red') return zone.signalRed ?? SEMAPHORE_SIGNAL_DEFAULT.red;
+  if (phase === 'yellow') return zone.signalYellow ?? SEMAPHORE_SIGNAL_DEFAULT.yellow;
+  const base = zone.signalGreen ?? SEMAPHORE_SIGNAL_DEFAULT.green;
+  const runLast = Math.max(0, Math.round(zone.pedRunLastSeconds ?? 0));
+  if (runLast > 0 && (base === 'ped_walk' || base === 'ped_stop')) {
+    const greenDur = Math.max(1, zone.greenSeconds);
+    const hurryWindow = greenDur > 1 ? Math.min(runLast, greenDur - 1) : 0;
+    if (hurryWindow > 0 && remaining <= hurryWindow + 0.001) {
+      return 'ped_run';
+    }
+  }
+  return base;
+}
 /** Figura por defecto de cada fase. */
 export const SEMAPHORE_SIGNAL_DEFAULT: Record<'red' | 'yellow' | 'green', SemaphoreSignal> = {
   red: 'stop',
@@ -676,9 +756,46 @@ function fillPixelRoundedRect(
   }
 }
 
-/** Dibuja el número sólido con fuente condensada ajustada estrictamente dentro
- *  de (maxW × maxH) usando sus métricas reales de caja. */
-function drawSolidNumber(
+/** Opciones de fuente / estilo para el contador del semáforo. */
+export const COUNTDOWN_FONT_OPTIONS: Array<{ id: SemaphoreCountdownStyle; label: string }> = [
+  { id: 'solid', label: 'Condensada (DIN)' },
+  { id: 'matrix', label: 'Matricial LED' },
+  { id: 'mono', label: 'Digital Mono' },
+  { id: 'rounded', label: 'Redondeada' },
+  { id: 'stencil', label: 'Gruesa Impact' },
+  { id: 'seven', label: '7 segmentos' },
+];
+
+const SOLID_FONT_FAMILIES: Record<Exclude<SemaphoreCountdownStyle, 'seven' | 'matrix'>, string> = {
+  solid: '"DIN Condensed", "Arial Narrow", "Roboto Condensed", "Helvetica Neue", Arial, sans-serif',
+  mono: '"JetBrains Mono", "SF Mono", Menlo, Consolas, monospace',
+  rounded: '"Arial Rounded MT Bold", "SF Pro Rounded", "Trebuchet MS", ui-rounded, sans-serif',
+  stencil: 'Impact, "Arial Black", "Haettenschweiler", sans-serif',
+};
+
+export function countdownFontCss(style: SemaphoreCountdownStyle | undefined): string {
+  if (!style || style === 'seven' || style === 'matrix') {
+    return SOLID_FONT_FAMILIES.solid;
+  }
+  return SOLID_FONT_FAMILIES[style];
+}
+
+const MATRIX_DIGIT_5X7: Record<string, readonly number[]> = {
+  '0': [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+  '1': [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+  '2': [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+  '3': [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
+  '4': [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+  '5': [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+  '6': [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+  '7': [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+  '8': [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+  '9': [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+  ':': [0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00],
+};
+
+/** Dibuja dígitos matriciales 5×7 nítidos píxel a píxel centrados en (cx, cy). */
+function drawMatrixCountdownNumber(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
@@ -687,7 +804,46 @@ function drawSolidNumber(
   text: string,
   color: string
 ): void {
-  const fontFamily = '"Arial Narrow", "Roboto Condensed", "Impact", "Helvetica Neue", Arial, sans-serif';
+  const chars = text.split('');
+  if (chars.length === 0) return;
+  const baseCols = chars.reduce((acc, ch) => acc + (ch === ':' ? 3 : 5) + 1, -1);
+  const scale = Math.max(1, Math.min(Math.floor(maxW / Math.max(1, baseCols)), Math.floor(maxH / 7)));
+  const totalW = baseCols * scale;
+  const totalH = 7 * scale;
+  let x = Math.round(cx - totalW / 2);
+  const y0 = Math.round(cy - totalH / 2);
+  ctx.fillStyle = color;
+
+  for (const ch of chars) {
+    const glyph = MATRIX_DIGIT_5X7[ch] ?? MATRIX_DIGIT_5X7['0'];
+    const chW = ch === ':' ? 3 : 5;
+    const xShift = ch === ':' ? -1 : 0;
+    for (let row = 0; row < 7; row++) {
+      const bits = glyph[row];
+      for (let col = 0; col < 5; col++) {
+        if ((bits & (1 << (4 - col))) === 0) continue;
+        const drawCol = col + xShift;
+        if (drawCol < 0 || drawCol >= chW) continue;
+        ctx.fillRect(x + drawCol * scale, y0 + row * scale, scale, scale);
+      }
+    }
+    x += (chW + 1) * scale;
+  }
+}
+
+/** Dibuja el número sólido con la fuente elegida ajustada estrictamente dentro
+ *  de (maxW × maxH) usando sus métricas reales de caja. */
+function drawSolidNumber(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  maxW: number,
+  maxH: number,
+  text: string,
+  color: string,
+  style: Exclude<SemaphoreCountdownStyle, 'seven' | 'matrix'> = 'solid'
+): void {
+  const fontFamily = SOLID_FONT_FAMILIES[style];
   let pxSize = Math.max(8, Math.round(maxH * 1.15));
   let metrics: TextMetrics | null = null;
   for (let i = 0; i < 24 && pxSize >= 8; i++) {
@@ -875,23 +1031,26 @@ function computeSemaphoreLayout(zone: SemaphoreZoneConfig): {
   };
 }
 
-/** Dibuja una sola lámpara (índice 0=rojo, 1=ámbar, 2=verde) en su celda. */
+/** Dibuja una sola lámpara en `rect` con el color/expresión de `colorKey` (o apagada). */
 function drawSingleSemaphoreLamp(
   ctx: CanvasRenderingContext2D,
   zone: SemaphoreZoneConfig,
   lampIdx: number,
   isOn: boolean,
-  box?: LampBox
+  box?: LampBox,
+  colorKeyOverride?: 'red' | 'green' | 'yellow'
 ): void {
   const lamp = SEMAPHORE_LAMPS[lampIdx];
+  const colorKey = colorKeyOverride ?? lamp.key;
   const rect = box ?? computeSemaphoreLayout(zone).lamps[lampIdx];
   const size = Math.min(rect.w, rect.h);
   const lampShape = zone.lampShape ?? 'circle';
   const offCenterDot = zone.offCenterDot ?? false;
   const lampFaces = zone.lampFaces ?? false;
 
-  const activeColor = semaphoreLampColor(zone, lamp.key);
-  const fill = isOn ? activeColor : lamp.off;
+  const activeColor = semaphoreLampColor(zone, colorKey);
+  const offColor = SEMAPHORE_LAMPS.find((l) => l.key === colorKey)?.off ?? lamp.off;
+  const fill = isOn ? activeColor : offColor;
 
   if (lampShape === 'square') {
     ctx.fillStyle = fill;
@@ -904,7 +1063,7 @@ function drawSingleSemaphoreLamp(
   }
 
   if (isOn && lampFaces) {
-    drawLampInnerFace(ctx, rect.x0, rect.y0, rect.w, rect.h, lamp.key);
+    drawLampInnerFace(ctx, rect.x0, rect.y0, rect.w, rect.h, colorKey);
   }
 
   if (!isOn && offCenterDot) {
@@ -916,13 +1075,38 @@ function drawSingleSemaphoreLamp(
   }
 }
 
-/** Dibuja exclusivamente los 3 focos del semáforo. */
+/** Dibuja los 3 módulos de foco unificados en un solo bloque del color activo con esquinas curvas. */
+function drawUnifiedRoundedLamp(
+  ctx: CanvasRenderingContext2D,
+  zone: SemaphoreZoneConfig,
+  phase: 'red' | 'green' | 'yellow',
+  layout: ReturnType<typeof computeSemaphoreLayout>
+): void {
+  const b = layout.lampsBounds;
+  const color = semaphoreLampColor(zone, phase);
+  const cornerR = Math.max(4, Math.round(Math.min(b.w, b.h) * 0.34));
+  fillPixelRoundedRect(ctx, b.x0, b.y0, b.w, b.h, cornerR, color);
+  if (zone.lampFaces) {
+    drawLampInnerFace(ctx, layout.lamps[1].x0, layout.lamps[1].y0, layout.lamps[1].w, layout.lamps[1].h, phase);
+  }
+}
+
+/** Dibuja los focos según `lampLayout`: 3 separados, bloque único curvo, o solo centro. */
 function drawSemaphoreLampsOnly(
   ctx: CanvasRenderingContext2D,
   zone: SemaphoreZoneConfig,
   phase: 'red' | 'green' | 'yellow'
 ): void {
   const layout = computeSemaphoreLayout(zone);
+  const lampLayout = zone.lampLayout ?? 'three';
+  if (lampLayout === 'center_only') {
+    drawSingleSemaphoreLamp(ctx, zone, 1, true, layout.lamps[1], phase);
+    return;
+  }
+  if (lampLayout === 'unified_rounded') {
+    drawUnifiedRoundedLamp(ctx, zone, phase, layout);
+    return;
+  }
   for (let i = 0; i < SEMAPHORE_LAMPS.length; i++) {
     drawSingleSemaphoreLamp(ctx, zone, i, SEMAPHORE_LAMPS[i].key === phase, layout.lamps[i]);
   }
@@ -949,9 +1133,8 @@ function drawSemaphoreCounterAndFigure(
     const maxH = Math.min(counterBox.h, zone.countdownSize ?? counterBox.h);
     const cy = counterBox.y0 + counterBox.h / 2;
     const cx = counterBox.x0 + counterBox.w / 2;
-    if ((zone.countdownStyle ?? 'seven') === 'solid') {
-      drawSolidNumber(ctx, cx, cy, counterBox.w * 0.94, Math.max(6, maxH * 0.92), text, color);
-    } else {
+    const cdStyle = zone.countdownStyle ?? 'seven';
+    if (cdStyle === 'seven') {
       drawSevenSegmentNumber(
         ctx,
         cx,
@@ -962,18 +1145,17 @@ function drawSemaphoreCounterAndFigure(
         counterBox.w * 0.92,
         zone.countdownThickness ?? 'normal'
       );
+    } else if (cdStyle === 'matrix') {
+      drawMatrixCountdownNumber(ctx, cx, cy, counterBox.w * 0.94, Math.max(7, maxH * 0.94), text, color);
+    } else {
+      drawSolidNumber(ctx, cx, cy, counterBox.w * 0.94, Math.max(6, maxH * 0.92), text, color, cdStyle);
     }
   }
 
   const figSize = Math.min(figureBox.w, figureBox.h);
   const figX = figureBox.x0 + figureBox.w / 2;
   const figY = figureBox.y0 + figureBox.h / 2;
-  const signal =
-    phase === 'green'
-      ? zone.signalGreen ?? SEMAPHORE_SIGNAL_DEFAULT.green
-      : phase === 'red'
-        ? zone.signalRed ?? SEMAPHORE_SIGNAL_DEFAULT.red
-        : zone.signalYellow ?? SEMAPHORE_SIGNAL_DEFAULT.yellow;
+  const signal = resolveSemaphoreSignal(zone, phase, remaining);
   drawSemaphoreFigure(ctx, figX, figY, figSize, signal, semaphoreLampColor(zone, phase), elapsedSec);
 }
 
@@ -1062,13 +1244,21 @@ export function drawSemaphoreZoneAnimated(
     : Math.max(0, Math.min(1, (activeTransSec - remaining) / activeTransSec));
 
   const layout = computeSemaphoreLayout(zone);
+  const lampLayout = zone.lampLayout ?? 'three';
   const activeIdx = SEMAPHORE_LAMPS.findIndex((l) => l.key === phase);
-  for (let i = 0; i < SEMAPHORE_LAMPS.length; i++) {
-    if (i !== activeIdx) drawSingleSemaphoreLamp(ctx, zone, i, false, layout.lamps[i]);
+  if (lampLayout === 'three') {
+    for (let i = 0; i < SEMAPHORE_LAMPS.length; i++) {
+      if (i !== activeIdx) drawSingleSemaphoreLamp(ctx, zone, i, false, layout.lamps[i]);
+    }
+    if (activeIdx < 0) return;
   }
-  if (activeIdx < 0) return;
 
-  const box = layout.lamps[activeIdx];
+  const box =
+    lampLayout === 'unified_rounded'
+      ? layout.lampsBounds
+      : lampLayout === 'center_only'
+        ? layout.lamps[1]
+        : layout.lamps[activeIdx];
   ctx.save();
   ctx.beginPath();
   ctx.rect(box.x0, box.y0, box.w, box.h);
@@ -1117,7 +1307,13 @@ export function drawSemaphoreZoneAnimated(
     else if (activeEffect === 'scroll_down') dy = -factor * box.h;
     ctx.translate(dx, dy);
   }
-  drawSingleSemaphoreLamp(ctx, zone, activeIdx, true, box);
+  if (lampLayout === 'unified_rounded') {
+    drawUnifiedRoundedLamp(ctx, zone, phase, layout);
+  } else if (lampLayout === 'center_only') {
+    drawSingleSemaphoreLamp(ctx, zone, 1, true, layout.lamps[1], phase);
+  } else {
+    drawSingleSemaphoreLamp(ctx, zone, activeIdx, true, box);
+  }
   ctx.restore();
 }
 
@@ -1285,6 +1481,52 @@ export function buildHD2020ProgramForProgram(
         { offsetSec: redDur + greenDur, dur: yellowDur, activeLampIdx: 1 },
       ];
 
+      const lampLayout = semZone.lampLayout ?? 'three';
+      const buildLampAreas = (pageImg: Uint8ClampedArray, activeLampIdx: number, inFx: number, outFx: number) => {
+        if (lampLayout === 'unified_rounded') {
+          return [
+            {
+              x: layout.lampsBounds.x0,
+              y: layout.lampsBounds.y0,
+              width: layout.lampsBounds.w,
+              height: layout.lampsBounds.h,
+              items: [{ pages: [pageImg], effect: inFx, clearEffect: outFx, speed: 1, holdSec: 1 }],
+            },
+          ];
+        }
+        if (lampLayout === 'center_only') {
+          const c = layout.lamps[1];
+          return [
+            {
+              x: c.x0,
+              y: c.y0,
+              width: c.w,
+              height: c.h,
+              items: [{ pages: [pageImg], effect: inFx, clearEffect: outFx, speed: 1, holdSec: 1 }],
+            },
+          ];
+        }
+        return [0, 1, 2].map((lampIdx) => {
+          const box = layout.lamps[lampIdx];
+          const isActive = lampIdx === activeLampIdx;
+          return {
+            x: box.x0,
+            y: box.y0,
+            width: box.w,
+            height: box.h,
+            items: [
+              {
+                pages: [pageImg],
+                effect: isActive ? inFx : 0,
+                clearEffect: isActive ? outFx : 201,
+                speed: 1,
+                holdSec: 1,
+              },
+            ],
+          };
+        });
+      };
+
       const hpSpecs: HD2020ProgramSpec[] = [];
       for (const ph of phases) {
         const hasEntry = semEntry !== 0;
@@ -1293,25 +1535,7 @@ export function buildHD2020ProgramForProgram(
         // Paso A (Entrada): el foco activo completa su efecto (playByDuration=0, speed=1)
         // mientras contador + figura quedan paralizados en el valor inicial.
         if (hasEntry) {
-          const lampAreas = [0, 1, 2].map((lampIdx) => {
-            const box = layout.lamps[lampIdx];
-            const isActive = lampIdx === ph.activeLampIdx;
-            return {
-              x: box.x0,
-              y: box.y0,
-              width: box.w,
-              height: box.h,
-              items: [
-                {
-                  pages: [images[ph.offsetSec]],
-                  effect: isActive ? semEntry : 0,
-                  clearEffect: 201,
-                  speed: 1,
-                  holdSec: 1,
-                },
-              ],
-            };
-          });
+          const lampAreas = buildLampAreas(images[ph.offsetSec], ph.activeLampIdx, semEntry, 201);
           hpSpecs.push({
             durationSec: 0,
             areas: [
@@ -1365,25 +1589,7 @@ export function buildHD2020ProgramForProgram(
         // Paso C (Salida en "01"): efecto de salida con el contador paralizado en 01.
         if (hasExit) {
           const lastIdx = ph.offsetSec + ph.dur - 1;
-          const lampAreas = [0, 1, 2].map((lampIdx) => {
-            const box = layout.lamps[lampIdx];
-            const isActive = lampIdx === ph.activeLampIdx;
-            return {
-              x: box.x0,
-              y: box.y0,
-              width: box.w,
-              height: box.h,
-              items: [
-                {
-                  pages: [images[lastIdx]],
-                  effect: 0,
-                  clearEffect: isActive ? semExit : 201,
-                  speed: 1,
-                  holdSec: 1,
-                },
-              ],
-            };
-          });
+          const lampAreas = buildLampAreas(images[lastIdx], ph.activeLampIdx, 0, semExit);
           hpSpecs.push({
             durationSec: 0,
             areas: [

@@ -20,12 +20,22 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react';
-import type { MatrixProgram, MatrixZone, SemaphoreSignal, SemaphoreZoneConfig, TextEffectType } from '../types/huidu';
+import type {
+  MatrixProgram,
+  MatrixZone,
+  SemaphoreLampLayout,
+  SemaphoreSignal,
+  SemaphoreZoneConfig,
+  TextEffectType,
+} from '../types/huidu';
 import {
+  COUNTDOWN_FONT_OPTIONS,
   SEMAPHORE_COLORS,
   SEMAPHORE_SIGNAL_DEFAULT,
+  countdownFontCss,
   easeOutBounce,
   isSemaphoreVertical,
+  resolveSemaphoreSignal,
   semaphoreLampColor,
   semaphoreState,
   semaphoreTransitionSec,
@@ -78,6 +88,7 @@ const SIGNAL_OPTIONS: Array<{ value: SemaphoreSignal; label: string }> = [
   { value: 'turn_left', label: 'Giro ↰' },
   { value: 'turn_right', label: 'Giro ↱' },
   { value: 'ped_walk', label: 'Peatón caminando' },
+  { value: 'ped_run', label: 'Peatón corriendo' },
   { value: 'ped_stop', label: 'Peatón parado' },
   { value: 'face_angry', label: 'Carita enojada' },
   { value: 'face_happy', label: 'Carita feliz' },
@@ -96,6 +107,7 @@ const SIGNAL_ICON: Record<SemaphoreSignal, React.ComponentType<React.SVGProps<SV
   turn_left: CornerUpLeft,
   turn_right: CornerUpRight,
   ped_walk: Footprints,
+  ped_run: Footprints,
   ped_stop: PersonStanding,
   face_angry: Angry,
   face_happy: Smile,
@@ -183,6 +195,32 @@ const SevenSegmentNumber: React.FC<{ text: string; color: string; height: number
   </div>
 );
 
+const LampFaceSvg: React.FC<{ phaseKey: 'red' | 'green' | 'yellow' }> = ({ phaseKey }) => (
+  <svg viewBox="0 0 32 32" className="w-4/5 h-4/5" fill="none" stroke="#000000" strokeWidth="1.7" strokeLinecap="round">
+    {phaseKey === 'red' ? (
+      <>
+        <path d="M8 9 L13 12" />
+        <path d="M24 9 L19 12" />
+        <circle cx="11" cy="14.5" r="1.2" fill="#000000" stroke="none" />
+        <circle cx="21" cy="14.5" r="1.2" fill="#000000" stroke="none" />
+        <path d="M10 23 Q16 18.5 22 23" />
+      </>
+    ) : phaseKey === 'green' ? (
+      <>
+        <path d="M11 9.5 L11 13.5" />
+        <path d="M21 9.5 L21 13.5" />
+        <path d="M9.5 19 Q16 24 22.5 19" />
+      </>
+    ) : (
+      <>
+        <path d="M11 10 L11 14" />
+        <path d="M21 10 L21 14" />
+        <path d="M10 21 L22 21" />
+      </>
+    )}
+  </svg>
+);
+
 export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
   screenWidth,
   screenHeight,
@@ -254,16 +292,13 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
     ? Math.max(14, Math.min(cdMaxPreview, cdMaxPreview * ((zone.countdownSize ?? zone.height) / Math.max(1, zone.height))))
     : 24;
 
-  // Figura del módulo 6 según la fase activa.
+  // Figura del módulo 6 según la fase activa (incluye camina → corre al final del verde).
   const activeSignal: SemaphoreSignal = zone
-    ? state.phase === 'green'
-      ? zone.signalGreen ?? SEMAPHORE_SIGNAL_DEFAULT.green
-      : state.phase === 'red'
-        ? zone.signalRed ?? SEMAPHORE_SIGNAL_DEFAULT.red
-        : zone.signalYellow ?? SEMAPHORE_SIGNAL_DEFAULT.yellow
+    ? resolveSemaphoreSignal(zone, state.phase, remainingInt)
     : 'stop';
   const ActiveSignalIcon = SIGNAL_ICON[activeSignal];
   const walkStep = Math.floor(elapsedSec * 2) % 2;
+  const runStep = Math.floor(elapsedSec * 6) % 2;
 
   // Estilo de transición de entrada/salida para la previsualización en vivo.
   const previewTransitionStyle = (() => {
@@ -414,70 +449,98 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
               }
             >
               <div className={isVertical ? 'flex flex-col gap-2' : 'flex gap-1.5 h-16'}>
-                <div className={isVertical ? 'flex flex-col gap-2' : 'flex-[3] flex gap-1.5'}>
-                  {LAMP_ORDER.map((lamp) => {
-                    const active = lamp.key === state.phase;
-                    const on = semaphoreLampColor(zone, lamp.key);
-                    const shape = zone.lampShape ?? 'circle';
-                    const shapeClass = isVertical
-                      ? shape === 'square'
-                        ? 'w-16 h-16 rounded-none border-0'
-                        : shape === 'rounded'
-                          ? 'w-16 h-16 rounded-lg border-0'
-                          : 'w-16 h-16 rounded-full border'
-                      : shape === 'square'
-                        ? 'w-full h-full rounded-none border-0'
-                        : shape === 'rounded'
-                          ? 'w-full h-full rounded-lg border-0'
-                          : 'w-11 h-11 rounded-full border';
+                {(() => {
+                  const lampLayout = zone.lampLayout ?? 'three';
+                  const shape = zone.lampShape ?? 'circle';
+                  const shapeClass = isVertical
+                    ? shape === 'square'
+                      ? 'w-16 h-16 rounded-none border-0'
+                      : shape === 'rounded'
+                        ? 'w-16 h-16 rounded-lg border-0'
+                        : 'w-16 h-16 rounded-full border'
+                    : shape === 'square'
+                      ? 'w-full h-full rounded-none border-0'
+                      : shape === 'rounded'
+                        ? 'w-full h-full rounded-lg border-0'
+                        : 'w-11 h-11 rounded-full border';
+
+                  if (lampLayout === 'unified_rounded') {
                     return (
-                      <div key={lamp.key} className="flex-1 flex items-center justify-center overflow-hidden">
+                      <div className={isVertical ? 'flex flex-col' : 'flex-[3] flex'} style={previewTransitionStyle}>
                         <div
-                          className={`relative flex items-center justify-center transition-colors duration-150 ${shapeClass}`}
+                          className={`relative flex items-center justify-center rounded-2xl transition-colors duration-150 ${
+                            isVertical ? 'w-16 h-52 mx-auto' : 'w-full h-full'
+                          }`}
                           style={{
-                            ...(active ? previewTransitionStyle : {}),
-                            backgroundColor: active ? on : '#161B24',
-                            borderColor: active ? on : '#232B38',
-                            boxShadow: active ? `0 0 18px ${on}aa` : 'none',
+                            backgroundColor: phaseColor,
+                            boxShadow: `0 0 18px ${phaseColor}aa`,
                           }}
-                          aria-label={lamp.label}
+                          aria-label={PHASE_LABEL[state.phase]}
                         >
-                          {!active && zone.offCenterDot && (
-                            <span
-                              className="w-1 h-1 rounded-full"
-                              style={{ backgroundColor: on, boxShadow: `0 0 4px ${on}` }}
-                            />
-                          )}
-                          {active && zone.lampFaces && (
-                            <svg viewBox="0 0 32 32" className="w-4/5 h-4/5" fill="none" stroke="#000000" strokeWidth="1.7" strokeLinecap="round">
-                              {lamp.key === 'red' ? (
-                                <>
-                                  <path d="M8 9 L13 12" />
-                                  <path d="M24 9 L19 12" />
-                                  <circle cx="11" cy="14.5" r="1.2" fill="#000000" stroke="none" />
-                                  <circle cx="21" cy="14.5" r="1.2" fill="#000000" stroke="none" />
-                                  <path d="M10 23 Q16 18.5 22 23" />
-                                </>
-                              ) : lamp.key === 'green' ? (
-                                <>
-                                  <path d="M11 9.5 L11 13.5" />
-                                  <path d="M21 9.5 L21 13.5" />
-                                  <path d="M9.5 19 Q16 24 22.5 19" />
-                                </>
-                              ) : (
-                                <>
-                                  <path d="M11 10 L11 14" />
-                                  <path d="M21 10 L21 14" />
-                                  <path d="M10 21 L22 21" />
-                                </>
-                              )}
-                            </svg>
+                          {zone.lampFaces && (
+                            <div className="w-12 h-12 flex items-center justify-center">
+                              <LampFaceSvg phaseKey={state.phase} />
+                            </div>
                           )}
                         </div>
                       </div>
                     );
-                  })}
-                </div>
+                  }
+
+                  if (lampLayout === 'center_only') {
+                    return (
+                      <div className={isVertical ? 'flex flex-col gap-2' : 'flex-[3] flex gap-1.5'}>
+                        <div className="flex-1" />
+                        <div className="flex-1 flex items-center justify-center overflow-hidden">
+                          <div
+                            className={`relative flex items-center justify-center transition-colors duration-150 ${shapeClass}`}
+                            style={{
+                              ...previewTransitionStyle,
+                              backgroundColor: phaseColor,
+                              borderColor: phaseColor,
+                              boxShadow: `0 0 18px ${phaseColor}aa`,
+                            }}
+                            aria-label={PHASE_LABEL[state.phase]}
+                          >
+                            {zone.lampFaces && <LampFaceSvg phaseKey={state.phase} />}
+                          </div>
+                        </div>
+                        <div className="flex-1" />
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className={isVertical ? 'flex flex-col gap-2' : 'flex-[3] flex gap-1.5'}>
+                      {LAMP_ORDER.map((lamp) => {
+                        const active = lamp.key === state.phase;
+                        const on = semaphoreLampColor(zone, lamp.key);
+                        return (
+                          <div key={lamp.key} className="flex-1 flex items-center justify-center overflow-hidden">
+                            <div
+                              className={`relative flex items-center justify-center transition-colors duration-150 ${shapeClass}`}
+                              style={{
+                                ...(active ? previewTransitionStyle : {}),
+                                backgroundColor: active ? on : '#161B24',
+                                borderColor: active ? on : '#232B38',
+                                boxShadow: active ? `0 0 18px ${on}aa` : 'none',
+                              }}
+                              aria-label={lamp.label}
+                            >
+                              {!active && zone.offCenterDot && (
+                                <span
+                                  className="w-1 h-1 rounded-full"
+                                  style={{ backgroundColor: on, boxShadow: `0 0 4px ${on}` }}
+                                />
+                              )}
+                              {active && zone.lampFaces && <LampFaceSvg phaseKey={lamp.key} />}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
                 <div
                   className={
                     isVertical
@@ -486,19 +549,27 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
                   }
                 >
                   {zone.showCountdown ? (
-                    (zone.countdownStyle ?? 'seven') === 'solid' ? (
-                      <span
-                        className="font-sans font-extrabold tracking-tighter tabular-nums leading-none"
-                        style={{ color: phaseColor, fontSize: Math.min(isVertical ? 34 : 46, cdPreviewH * 0.92) }}
-                      >
-                        {cdText}
-                      </span>
-                    ) : (
+                    (zone.countdownStyle ?? 'seven') === 'seven' ? (
                       <SevenSegmentNumber
                         text={cdText}
                         color={phaseColor}
                         height={Math.min(isVertical ? 34 : 46, cdPreviewH)}
                       />
+                    ) : (
+                      <span
+                        className="font-extrabold tabular-nums leading-none"
+                        style={{
+                          color: phaseColor,
+                          fontSize: Math.min(isVertical ? 34 : 46, cdPreviewH * 0.92),
+                          fontFamily:
+                            zone.countdownStyle === 'matrix'
+                              ? '"JetBrains Mono", "SF Mono", monospace'
+                              : countdownFontCss(zone.countdownStyle),
+                          letterSpacing: zone.countdownStyle === 'matrix' ? '0.06em' : '-0.03em',
+                        }}
+                      >
+                        {cdText}
+                      </span>
                     )
                   ) : (
                     <span className="text-[10px] text-slate-600">contador off</span>
@@ -511,7 +582,29 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
                       : 'flex-1 flex items-center justify-center border-l border-slate-800'
                   }
                 >
-                  {activeSignal === 'ped_walk' ? (
+                  {activeSignal === 'ped_run' ? (
+                    <svg viewBox="0 0 32 32" className={isVertical ? 'w-12 h-12' : 'w-9 h-9'} fill="none" stroke={phaseColor} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                      <line x1="2" y1="11" x2="8" y2="11" strokeWidth="1.8" />
+                      <line x1="1" y1="15" x2="7" y2="15" strokeWidth="1.8" />
+                      <circle cx="20.5" cy="5.5" r="2.5" fill={phaseColor} stroke="none" />
+                      <path d="M19.5 9 L15 17.5" />
+                      {runStep === 0 ? (
+                        <>
+                          <path d="M18 11 L23 13.5 L25.5 10" />
+                          <path d="M17.5 11.5 L12.5 14 L10.5 17" />
+                          <path d="M15 17.5 L22 21 L20.5 27.5" />
+                          <path d="M15 17.5 L10 23.5 L6.5 21.5" />
+                        </>
+                      ) : (
+                        <>
+                          <path d="M18 11 L13 13.5 L11.5 10.5" />
+                          <path d="M17.5 11.5 L22.5 15 L25 13" />
+                          <path d="M15 17.5 L19.5 24 L24.5 23.5" />
+                          <path d="M15 17.5 L12 22 L12.5 28" />
+                        </>
+                      )}
+                    </svg>
+                  ) : activeSignal === 'ped_walk' ? (
                     <svg viewBox="0 0 32 32" className={isVertical ? 'w-12 h-12' : 'w-9 h-9'} fill="none" stroke={phaseColor} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
                       <circle cx="17" cy="5.5" r="2.6" fill={phaseColor} stroke="none" />
                       <path d="M16.5 9 L15 18" />
@@ -693,44 +786,46 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
                   </div>
 
                   <div>
-                    <span className="block text-[11px] text-slate-400 mb-1.5">Estilo del número</span>
-                    <div className="flex gap-2">
-                      {(['seven', 'solid'] as const).map((style) => (
+                    <span className="block text-[11px] text-slate-400 mb-1.5">Tipo de letra del contador</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {COUNTDOWN_FONT_OPTIONS.map((opt) => (
                         <button
-                          key={style}
+                          key={opt.id}
                           type="button"
-                          onClick={() => update({ countdownStyle: style })}
+                          onClick={() => update({ countdownStyle: opt.id })}
                           className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
-                            (zone.countdownStyle ?? 'seven') === style
+                            (zone.countdownStyle ?? 'seven') === opt.id
                               ? 'border-sky-500 bg-sky-500/15 text-sky-300'
                               : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
                           }`}
                         >
-                          {style === 'seven' ? '7 segmentos' : 'Sólido'}
+                          {opt.label}
                         </button>
                       ))}
                     </div>
                   </div>
 
-                  <div>
-                    <span className="block text-[11px] text-slate-400 mb-1.5">Grosor del trazo</span>
-                    <div className="flex gap-2">
-                      {(['thin', 'normal', 'thick'] as const).map((th) => (
-                        <button
-                          key={th}
-                          type="button"
-                          onClick={() => update({ countdownThickness: th })}
-                          className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
-                            (zone.countdownThickness ?? 'normal') === th
-                              ? 'border-sky-500 bg-sky-500/15 text-sky-300'
-                              : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
-                          }`}
-                        >
-                          {th === 'thin' ? 'Fino' : th === 'thick' ? 'Grueso' : 'Normal'}
-                        </button>
-                      ))}
+                  {(zone.countdownStyle ?? 'seven') === 'seven' && (
+                    <div>
+                      <span className="block text-[11px] text-slate-400 mb-1.5">Grosor del trazo (7 segmentos)</span>
+                      <div className="flex gap-2">
+                        {(['thin', 'normal', 'thick'] as const).map((th) => (
+                          <button
+                            key={th}
+                            type="button"
+                            onClick={() => update({ countdownThickness: th })}
+                            className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
+                              (zone.countdownThickness ?? 'normal') === th
+                                ? 'border-sky-500 bg-sky-500/15 text-sky-300'
+                                : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+                            }`}
+                          >
+                            {th === 'thin' ? 'Fino' : th === 'thick' ? 'Grueso' : 'Normal'}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  </div>
+                  )}
 
                   <div>
                     <span className="block text-[11px] text-slate-400 mb-1.5">Formato del valor</span>
@@ -787,12 +882,32 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
                   <button
                     type="button"
                     onClick={() =>
-                      update({ signalRed: 'ped_stop', signalYellow: 'warning', signalGreen: 'ped_walk' })
+                      update({
+                        signalRed: 'ped_stop',
+                        signalYellow: 'warning',
+                        signalGreen: 'ped_walk',
+                        pedRunLastSeconds: 0,
+                      })
                     }
                     className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-slate-700 bg-[#0B0F17] text-slate-200 hover:border-sky-500/60 transition-colors"
                   >
                     Set peatonal
                     <span className="text-slate-500 ml-1.5">rojo = parado · verde = caminando</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      update({
+                        signalRed: 'ped_stop',
+                        signalYellow: 'warning',
+                        signalGreen: 'ped_walk',
+                        pedRunLastSeconds: 5,
+                      })
+                    }
+                    className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-amber-500/50 bg-amber-500/10 text-amber-200 hover:border-amber-400 transition-colors"
+                  >
+                    Peatonal camina → corre
+                    <span className="text-amber-300/70 ml-1.5">corre últimos 5 s antes de cambiar</span>
                   </button>
                   <button
                     type="button"
@@ -829,6 +944,32 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
                     Set caritas
                     <span className="text-slate-500 ml-1.5">rojo = enojada · verde = feliz</span>
                   </button>
+                </div>
+                <div>
+                  <span className="block text-[11px] text-slate-400 mb-1.5">
+                    Correr antes de cambiar de verde a otro color
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { sec: 0, label: 'No correr (0 s)' },
+                      { sec: 3, label: 'Últimos 3 s' },
+                      { sec: 5, label: 'Últimos 5 s' },
+                      { sec: 8, label: 'Últimos 8 s' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.sec}
+                        type="button"
+                        onClick={() => update({ pedRunLastSeconds: opt.sec })}
+                        className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
+                          (zone.pedRunLastSeconds ?? 0) === opt.sec
+                            ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                            : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
@@ -889,6 +1030,31 @@ export const SemaphoreStudio: React.FC<SemaphoreStudioProps> = ({
                         }}
                         className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
                           (zone.orientation ?? 'auto') === opt.id
+                            ? 'border-sky-500 bg-sky-500/15 text-sky-300'
+                            : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <span className="block text-[11px] text-slate-400 mb-1.5">Disposición de los focos</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'three', label: '3 focos (R / A / V)' },
+                        { id: 'unified_rounded', label: '3 focos unidos (esquinas curvas)' },
+                        { id: 'center_only', label: 'Solo foco central (cambia color)' },
+                      ] as Array<{ id: SemaphoreLampLayout; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => update({ lampLayout: opt.id })}
+                        className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
+                          (zone.lampLayout ?? 'three') === opt.id
                             ? 'border-sky-500 bg-sky-500/15 text-sky-300'
                             : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
                         }`}

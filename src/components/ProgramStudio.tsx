@@ -7,12 +7,13 @@ import type {
   MatrixProgram,
   MatrixZone,
   NumberFormat,
+  SemaphoreLampLayout,
   SemaphoreSignal,
   SemaphoreZoneConfig,
   TextEffectType,
   TextZoneConfig,
 } from '../types/huidu';
-import { SEMAPHORE_COLORS, SEMAPHORE_SIGNAL_DEFAULT } from '../lib/hd2020Render';
+import { COUNTDOWN_FONT_OPTIONS, SEMAPHORE_COLORS, SEMAPHORE_SIGNAL_DEFAULT } from '../lib/hd2020Render';
 
 interface ProgramStudioProps {
   programs: MatrixProgram[];
@@ -77,6 +78,7 @@ const SIGNAL_OPTIONS: Array<{ value: SemaphoreSignal; label: string }> = [
   { value: 'turn_left', label: 'Giro ↰' },
   { value: 'turn_right', label: 'Giro ↱' },
   { value: 'ped_walk', label: 'Peatón caminando' },
+  { value: 'ped_run', label: 'Peatón corriendo' },
   { value: 'ped_stop', label: 'Peatón parado' },
   { value: 'face_angry', label: 'Carita enojada' },
   { value: 'face_happy', label: 'Carita feliz' },
@@ -802,43 +804,45 @@ const SemaphoreZoneControls: React.FC<{
           />
         </div>
         <div>
-          <span className="block text-[11px] text-slate-400 mb-1.5">Estilo del número</span>
-          <div className="flex gap-2">
-            {(['seven', 'solid'] as const).map((style) => (
+          <span className="block text-[11px] text-slate-400 mb-1.5">Tipo de letra del contador</span>
+          <div className="flex flex-wrap gap-1.5">
+            {COUNTDOWN_FONT_OPTIONS.map((opt) => (
               <button
-                key={style}
+                key={opt.id}
                 type="button"
-                onClick={() => onUpdate({ countdownStyle: style })}
+                onClick={() => onUpdate({ countdownStyle: opt.id })}
                 className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
-                  (zone.countdownStyle ?? 'seven') === style
+                  (zone.countdownStyle ?? 'seven') === opt.id
                     ? 'border-sky-500 bg-sky-500/15 text-sky-300'
                     : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
                 }`}
               >
-                {style === 'seven' ? '7 segmentos' : 'Sólido'}
+                {opt.label}
               </button>
             ))}
           </div>
         </div>
-        <div>
-          <span className="block text-[11px] text-slate-400 mb-1.5">Grosor del trazo</span>
-          <div className="flex gap-2">
-            {(['thin', 'normal', 'thick'] as const).map((th) => (
-              <button
-                key={th}
-                type="button"
-                onClick={() => onUpdate({ countdownThickness: th })}
-                className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
-                  (zone.countdownThickness ?? 'normal') === th
-                    ? 'border-sky-500 bg-sky-500/15 text-sky-300'
-                    : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
-                }`}
-              >
-                {th === 'thin' ? 'Fino' : th === 'thick' ? 'Grueso' : 'Normal'}
-              </button>
-            ))}
+        {(zone.countdownStyle ?? 'seven') === 'seven' && (
+          <div>
+            <span className="block text-[11px] text-slate-400 mb-1.5">Grosor del trazo (7 segmentos)</span>
+            <div className="flex gap-2">
+              {(['thin', 'normal', 'thick'] as const).map((th) => (
+                <button
+                  key={th}
+                  type="button"
+                  onClick={() => onUpdate({ countdownThickness: th })}
+                  className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
+                    (zone.countdownThickness ?? 'normal') === th
+                      ? 'border-sky-500 bg-sky-500/15 text-sky-300'
+                      : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+                  }`}
+                >
+                  {th === 'thin' ? 'Fino' : th === 'thick' ? 'Grueso' : 'Normal'}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
         <div>
           <span className="block text-[11px] text-slate-400 mb-1.5">Formato del valor</span>
           <div className="flex gap-2">
@@ -892,11 +896,19 @@ const SemaphoreZoneControls: React.FC<{
       <div className="flex flex-wrap gap-2">
         <button
           type="button"
-          onClick={() => onUpdate({ signalRed: 'ped_stop', signalYellow: 'warning', signalGreen: 'ped_walk' })}
+          onClick={() => onUpdate({ signalRed: 'ped_stop', signalYellow: 'warning', signalGreen: 'ped_walk', pedRunLastSeconds: 0 })}
           className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-slate-700 bg-[#0B0F17] text-slate-200 hover:border-sky-500/60 transition-colors"
         >
           Set peatonal
           <span className="text-slate-500 ml-1.5">rojo = parado · verde = caminando</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onUpdate({ signalRed: 'ped_stop', signalYellow: 'warning', signalGreen: 'ped_walk', pedRunLastSeconds: 5 })}
+          className="px-3 py-1.5 text-[11px] font-medium rounded-lg border border-amber-500/50 bg-amber-500/10 text-amber-200 hover:border-amber-400 transition-colors"
+        >
+          Peatonal camina → corre
+          <span className="text-amber-300/70 ml-1.5">corre últimos 5 s</span>
         </button>
         <button
           type="button"
@@ -906,6 +918,23 @@ const SemaphoreZoneControls: React.FC<{
           Set caritas
           <span className="text-slate-500 ml-1.5">rojo = enojada · verde = feliz</span>
         </button>
+      </div>
+      <div className="flex flex-wrap gap-1.5 items-center">
+        <span className="text-[11px] text-slate-400 mr-1">Correr antes de cambiar:</span>
+        {[0, 3, 5, 8].map((sec) => (
+          <button
+            key={sec}
+            type="button"
+            onClick={() => onUpdate({ pedRunLastSeconds: sec })}
+            className={`px-2.5 py-1 text-[11px] rounded-lg border transition-colors ${
+              (zone.pedRunLastSeconds ?? 0) === sec
+                ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+            }`}
+          >
+            {sec === 0 ? 'No' : `${sec} s`}
+          </button>
+        ))}
       </div>
     </div>
     <div className="space-y-3">
@@ -942,6 +971,28 @@ const SemaphoreZoneControls: React.FC<{
             }}
             className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
               (zone.orientation ?? 'auto') === opt.id
+                ? 'border-sky-500 bg-sky-500/15 text-sky-300'
+                : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
+            }`}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {(
+          [
+            { id: 'three', label: '3 focos (R / A / V)' },
+            { id: 'unified_rounded', label: '3 focos unidos (curvos)' },
+            { id: 'center_only', label: 'Solo foco central' },
+          ] as Array<{ id: SemaphoreLampLayout; label: string }>
+        ).map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => onUpdate({ lampLayout: opt.id })}
+            className={`px-3 py-1.5 text-[11px] rounded-lg border transition-colors ${
+              (zone.lampLayout ?? 'three') === opt.id
                 ? 'border-sky-500 bg-sky-500/15 text-sky-300'
                 : 'border-slate-700 bg-[#0B0F17] text-slate-300 hover:border-slate-500'
             }`}

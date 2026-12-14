@@ -140,9 +140,19 @@ export type SemaphoreSignal =
   | 'turn_left'
   | 'turn_right'
   | 'ped_walk'
+  | 'ped_run'
   | 'ped_stop'
   | 'face_angry'
   | 'face_happy';
+
+/** Disposición de los focos del semáforo:
+ *  - 'three': 3 focos separados (rojo, ámbar, verde).
+ *  - 'unified_rounded': los 3 focos prendidos juntos en el color activo formando un bloque con esquinas curvas.
+ *  - 'center_only': solo el foco central (puesto del ámbar) cambiando de color. */
+export type SemaphoreLampLayout = 'three' | 'unified_rounded' | 'center_only';
+
+/** Tipo de letra / estilo para los dígitos de cuenta regresiva del semáforo. */
+export type SemaphoreCountdownStyle = 'seven' | 'solid' | 'matrix' | 'mono' | 'rounded' | 'stencil';
 
 /** Zona de semáforo: el panel se divide en 6 módulos de 32×32. Módulos 1-3 =
  *  3 lámparas (rojo/amarillo/verde), módulos 4-5 = contador de la fase, módulo 6
@@ -158,6 +168,10 @@ export interface SemaphoreZoneConfig {
   height: number;
   /** Orientación del semáforo: 'auto' (vertical si alto > ancho), 'horizontal' o 'vertical'. */
   orientation?: 'auto' | 'horizontal' | 'vertical';
+  /** Disposición de los focos: 3 separados, bloque único curvo, o solo centro. */
+  lampLayout?: SemaphoreLampLayout;
+  /** Si > 0, en los últimos N segundos de la fase verde el peatón pasa de caminar a correr. */
+  pedRunLastSeconds?: number;
   /** Duración de la fase roja en segundos. */
   redSeconds: number;
   /** Duración de la fase amarilla en segundos. */
@@ -169,8 +183,8 @@ export interface SemaphoreZoneConfig {
   showCountdown: boolean;
   /** Alto del número en px (display de 7 segmentos). Si falta ocupa la altura del módulo. */
   countdownSize?: number;
-  /** Estilo del contador: display de 7 segmentos (por defecto) o dígitos sólidos. */
-  countdownStyle?: 'seven' | 'solid';
+  /** Estilo del contador: 7 segmentos, condensada ('solid'), matricial LED, mono, redondeada o cartel. */
+  countdownStyle?: SemaphoreCountdownStyle;
   /** Grosor del trazo del display de 7 segmentos. Por defecto 'normal'. */
   countdownThickness?: 'thin' | 'normal' | 'thick';
   /** Formato del contador: '03' en segundos (por defecto) o 'mm:ss'. */

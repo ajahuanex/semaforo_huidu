@@ -9,6 +9,8 @@ import { LedMatrixPreview } from './components/LedMatrixPreview';
 import { ProgramStudio } from './components/ProgramStudio';
 import { PixelEditorView } from './components/PixelEditorView';
 import { SemaphoreStudio } from './components/SemaphoreStudio';
+import { TextListApiView } from './components/TextListApiView';
+import { PixelJoyView } from './components/PixelJoyView';
 import { SdkInspectorView } from './components/SdkInspectorView';
 import { SdkDocsView } from './components/SdkDocsView';
 import {
@@ -25,6 +27,7 @@ import {
   effectCodeFor,
   HD2020_PORT,
   renderProgramToImage,
+  resolveSemaphoreSignal,
   semaphoreState,
   semaphoreTransitionSec,
 } from './lib/hd2020Render';
@@ -45,7 +48,7 @@ import type {
   PixelZoneConfig,
 } from './types/huidu';
 
-type AppTab = 'controller' | 'editor' | 'semaphore' | 'inspector' | 'docs';
+type AppTab = 'controller' | 'editor' | 'semaphore' | 'api-text' | 'pixeljoy' | 'inspector' | 'docs';
 
 interface ApiCommandFrame {
   cmdHex: string;
@@ -703,9 +706,12 @@ export default function App() {
       const exit = sem.exitEffect ?? 'immediate';
       const hasEntry = entry !== 'immediate';
       const hasExit = exit !== 'immediate';
-      const hasWalkingPed =
-        sem.signalGreen === 'ped_walk' || sem.signalRed === 'ped_walk' || sem.signalYellow === 'ped_walk';
-      if (!hasEntry && !hasExit && !hasWalkingPed) return 1000;
+      const hasWalkingOrRunningPed =
+        sem.signalGreen === 'ped_walk' ||
+        sem.signalGreen === 'ped_run' ||
+        sem.signalRed === 'ped_walk' ||
+        sem.signalYellow === 'ped_walk';
+      if (!hasEntry && !hasExit && !hasWalkingOrRunningPed) return 1000;
       const elapsedSec = Math.max(0, (Date.now() - sessionStartRef.current) / 1000);
       const { phase, remaining } = semaphoreState(sem, elapsedSec);
       const phaseDur = Math.max(1, phase === 'red' ? sem.redSeconds : phase === 'green' ? sem.greenSeconds : sem.yellowSeconds);
@@ -715,8 +721,9 @@ export default function App() {
       if ((hasEntry && phaseElapsed < transIn + 0.08) || (hasExit && remaining < transOut + 0.08)) {
         return 15;
       }
-      if (hasWalkingPed && phase === 'green') {
-        return 250;
+      if (hasWalkingOrRunningPed && phase === 'green') {
+        const effSig = resolveSemaphoreSignal(sem, 'green', remaining);
+        return effSig === 'ped_run' ? 120 : 250;
       }
       const msToNextBoundary = Math.max(40, Math.round((remaining - Math.floor(remaining)) * 1000) || 1000);
       return Math.min(500, msToNextBoundary);
@@ -912,6 +919,8 @@ export default function App() {
         signalYellow: 'warning',
         signalGreen: 'arrow_right',
         lampShape: 'circle',
+        lampLayout: 'three',
+        pedRunLastSeconds: 0,
         orientation: 'auto',
         offCenterDot: false,
         lampFaces: false,
@@ -1007,6 +1016,8 @@ export default function App() {
     { id: 'controller', label: 'Controlador' },
     { id: 'editor', label: 'Editor Visual' },
     { id: 'semaphore', label: 'Semáforo' },
+    { id: 'api-text', label: 'API Texto' },
+    { id: 'pixeljoy', label: 'PixelJoy (BLE)' },
     { id: 'inspector', label: 'Inspector SDK' },
     { id: 'docs', label: 'Documentación' },
   ];
@@ -1169,6 +1180,10 @@ export default function App() {
             onToggleLive={handleToggleLive}
           />
         )}
+
+        {activeTab === 'api-text' && <TextListApiView config={config} />}
+
+        {activeTab === 'pixeljoy' && <PixelJoyView config={config} activeProgram={activeProgram} />}
 
         {activeTab === 'inspector' && (
           <SdkInspectorView
